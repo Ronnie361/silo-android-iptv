@@ -28,18 +28,13 @@ class SiloMpvPlayerTest {
     }
 
     @Test
-    fun `parseMpvTrackListJson maps video, audio, and subtitle tracks into Media3 Tracks`() {
-        val json = """
-            [
-              {"id":1,"type":"video","codec":"hevc","selected":true,"demux-w":1920,"demux-h":1080,"demux-fps":23.976},
-              {"id":1,"type":"audio","codec":"eac3","lang":"eng","title":"English 5.1","selected":true,"demux-channel-count":6,"demux-samplerate":48000},
-              {"id":2,"type":"audio","codec":"aac","lang":"jpn","title":"Japanese","selected":false,"demux-channel-count":2,"demux-samplerate":48000},
-              {"id":1,"type":"sub","codec":"ass","lang":"eng","title":"English Signs","selected":true,"external":true}
-            ]
-        """.trimIndent()
-
-        val parsed = SiloMpvPlayer.parseMpvTrackListJson(json)
-        assertEquals(4, parsed.size)
+    fun `buildMedia3TracksFromMpv maps video, audio, and subtitle tracks cleanly`() {
+        val parsed = listOf(
+            MpvTrackInfo(id = 1, type = "video", title = null, lang = null, codec = "hevc", selected = true, external = false, width = 1920, height = 1080, fps = 23.976f),
+            MpvTrackInfo(id = 1, type = "audio", title = "English 5.1", lang = "eng", codec = "eac3", selected = true, external = false, audioChannels = 6, sampleRate = 48000),
+            MpvTrackInfo(id = 2, type = "audio", title = "Japanese", lang = "jpn", codec = "aac", selected = false, external = false, audioChannels = 2, sampleRate = 48000),
+            MpvTrackInfo(id = 1, type = "sub", title = "English Signs", lang = "eng", codec = "ass", selected = true, external = true),
+        )
 
         val tracks = SiloMpvPlayer.buildMedia3TracksFromMpv(parsed)
         assertEquals(4, tracks.groups.size)
@@ -66,6 +61,14 @@ class SiloMpvPlayerTest {
         assertEquals(MimeTypes.TEXT_SSA, sub1.getTrackFormat(0).sampleMimeType)
         assertEquals("1", SiloMpvPlayer.extractMpvTrackId(sub1.getTrackFormat(0).id))
         assertTrue(sub1.isTrackSelected(0))
+    }
+
+    @Test
+    fun `computeSafeCacheBudgetMb clamps native memory safely by device RAM`() {
+        assertEquals(16 to 24, SiloMpvPlayer.computeSafeCacheBudgetMb(requestedBackMb = 128, totalRamMb = 2048, isLowRamDevice = false, isLiveOptimized = false))
+        assertEquals(16 to 20, SiloMpvPlayer.computeSafeCacheBudgetMb(requestedBackMb = 64, totalRamMb = 1536, isLowRamDevice = true, isLiveOptimized = true))
+        assertEquals(32 to 48, SiloMpvPlayer.computeSafeCacheBudgetMb(requestedBackMb = 64, totalRamMb = 4096, isLowRamDevice = false, isLiveOptimized = false))
+        assertEquals(48 to 64, SiloMpvPlayer.computeSafeCacheBudgetMb(requestedBackMb = 128, totalRamMb = 8192, isLowRamDevice = false, isLiveOptimized = false))
     }
 
     @Test
