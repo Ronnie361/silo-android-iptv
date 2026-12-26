@@ -107,4 +107,24 @@ class SiloMpvPlayerTest {
         assertEquals("2", idMap["silo-sub:ext:99"])
         assertEquals("1", idMap["mpv:s:1"])
     }
+
+    @Test
+    fun `MpvCallQueue runs calls serially in FIFO order and drains bounded`() {
+        val queue = MpvCallQueue("test-mpv-queue")
+        val log = mutableListOf<String>()
+        queue.post("first") { log.add("first") }
+        queue.post("second") { log.add("second") }
+        val drained = queue.runBounded(1_000L, "drain") { log.add("third") }
+        assertTrue(drained)
+        assertEquals(listOf("first", "second", "third"), log)
+
+        val closeCalled = java.util.concurrent.CountDownLatch(1)
+        queue.close {
+            log.add("closed")
+            closeCalled.countDown()
+        }
+        assertTrue(closeCalled.await(1, java.util.concurrent.TimeUnit.SECONDS))
+        queue.post("after-close") { log.add("after-close") }
+        assertEquals(listOf("first", "second", "third", "closed"), log)
+    }
 }

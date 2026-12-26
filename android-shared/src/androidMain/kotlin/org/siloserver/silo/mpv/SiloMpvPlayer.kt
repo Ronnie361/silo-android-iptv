@@ -34,12 +34,16 @@ import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.Size
 import androidx.media3.common.util.UnstableApi
 import dev.jdtech.mpv.MPVLib
+import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
-import kotlin.math.roundToLong
 
 data class MpvTrackInfo(
     val id: Int,
@@ -72,18 +76,95 @@ data class MpvTelemetrySnapshot(
 )
 
 /**
+ * Dedicated single-threaded FIFO queue for all `MPVLib` native calls (Findroid pattern).
+ *
+ * Prevents:
+ * - Main-thread ANRs when libmpv's core is busy decoding/networking.
+ * - Cross-thread races between `attachSurface`, `detachSurface`, `loadfile`, and `destroy`.
+ * - AB-BA deadlocks between UI calls and `EventObserver` callbacks.
+ */
+internal class MpvCallQueue(name: String = "silo-mpv-calls") {
+    private val executor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, name).apply { isDaemon = true }
+    }
+
+    @Volatile private var closed = false
+    @Volatile private var stuck = false
+
+    fun post(label: String, block: () -> Unit) {
+        if (closed) return
+        try {
+            executor.execute { runSafely(label, block) }
+        } catch (_: RejectedExecutionException) {
+            // Queue closed during teardown.
+        }
+    }
+
+    fun <T> read(label: String, timeoutMs: Long = READ_TIMEOUT_MS, block: () -> T?): T? {
+        if (closed) return null
+        val wasStuck = stuck
+        val future = try {
+            executor.submit<T?> { runSafely(label, block) }
+        } catch (_: RejectedExecutionException) {
+            return null
+        }
+        return try {
+            future.get(if (wasStuck) 0L else timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (_: TimeoutException) {
+            if (!wasStuck) Log.w(TAG, "$label timed out after ${timeoutMs}ms")
+            stuck = true
+            null
+        } catch (e: Exception) {
+            Log.w(TAG, "$label failed", e)
+            null
+        }
+    }
+
+    fun runBounded(timeoutMs: Long, label: String = "drain", block: () -> Unit): Boolean =
+        read(label, timeoutMs) {
+            block()
+            true
+        } == true
+
+    fun close(last: () -> Unit) {
+        if (closed) return
+        closed = true
+        try {
+            executor.execute { runSafely("close", last) }
+        } catch (_: RejectedExecutionException) {
+            // Already shut down.
+        }
+        executor.shutdown()
+    }
+
+    private fun <T> runSafely(label: String, block: () -> T?): T? =
+        try {
+            block()
+        } catch (t: Throwable) {
+            Log.w(TAG, "MPV call '$label' failed", t)
+            null
+        } finally {
+            stuck = false
+        }
+
+    companion object {
+        private const val TAG = "MpvCallQueue"
+        const val READ_TIMEOUT_MS = 1_000L
+    }
+}
+
+/**
  * Media3 [Player] implementation backed by `dev.jdtech.mpv.MPVLib`.
  *
- * Threading & stability rules (matches Findroid / mpv-android best practices):
- * - Never hold a Kotlin monitor lock across blocking `MPVLib` calls (libmpv is
- *   internally thread-safe; holding an outer lock while the native event thread
- *   calls back causes AB-BA deadlocks / ANRs).
- * - Never call back into `MPVLib` synchronously from `MPVLib.EventObserver`
- *   callbacks; always dispatch to [mainHandler].
- * - Observe `time-pos`, `duration`, and `demuxer-cache-time` as `MPV_FORMAT_INT64`
- *   (1 Hz) rather than `MPV_FORMAT_DOUBLE` (60+ Hz) to avoid event-queue overflow.
- * - Enable FFmpeg HTTP reconnect (`stream-lavf-o`) and bound native cache memory
- *   to total device RAM so streams survive proxy idle drops and never OOM.
+ * Key stability guarantees:
+ * - All native `MPVLib` calls run serially on [mpvQueue] (Findroid's `MpvCallQueue` pattern).
+ * - On [stop], the native `MPVLib` instance is cleanly destroyed so opening a 2nd/3rd video
+ *   always starts with a pristine EGL/VO/decoder state (avoids Android `vo=gpu` 2nd-surface
+ *   re-attachment SIGSEGV and frees 100% of native memory while idle).
+ * - [needsLoad] prevents `setMediaItem()` + `prepare()` from issuing duplicate `loadfile`
+ *   commands back-to-back.
+ * - Uses `MPV_FORMAT_INT64` (1 Hz) observers + bounded native demuxer cache + FFmpeg HTTP
+ *   auto-reconnect + automatic Silo JWT refresh on mid-stream VOD errors.
  */
 @UnstableApi
 class SiloMpvPlayer(
@@ -102,7 +183,10 @@ class SiloMpvPlayer(
     private val mainHandler = Handler(mainLooper)
     private val listeners = CopyOnWriteArraySet<Player.Listener>()
     private val formatIdToMpvTrackId = ConcurrentHashMap<String, String>()
-    private val authRefreshExecutor = Executors.newSingleThreadExecutor()
+    private val mpvQueue = MpvCallQueue()
+    private val authRefreshExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "silo-mpv-auth").apply { isDaemon = true }
+    }
     private val released = AtomicBoolean(false)
     private val mpvRef = AtomicReference<MPVLib?>(null)
 
@@ -116,6 +200,7 @@ class SiloMpvPlayer(
     private var currentItemIndex: Int = 0
     private var pendingStartPositionMs: Long = C.TIME_UNSET
     private var isPrepared: Boolean = false
+    private var needsLoad: Boolean = false
     private var sidecarsMountedForItem: Boolean = false
     private var activeLoadGeneration: Long = 0L
     private var authRecoveryAttemptsForItem: Int = 0
@@ -146,24 +231,33 @@ class SiloMpvPlayer(
 
     private var attachedSurfaceView: SurfaceView? = null
     private var attachedSurfaceHolder: SurfaceHolder? = null
-    private var attachedSurface: Surface? = null
+    @Volatile private var attachedSurface: Surface? = null
+    // Accessed strictly on mpvQueue
     private var surfaceAttachedToMpv = false
+    private var mpvAttachedSurface: Surface? = null
+    @Volatile private var lastAudioDelaySec: Double = 0.0
+    @Volatile private var lastSubtitleDelaySec: Double = 0.0
 
     private val surfaceCallback = object : SurfaceHolder.Callback {
         override fun surfaceCreated(holder: SurfaceHolder) {
-            attachNativeSurface(holder.surface)
+            val surface = holder.surface
+            attachedSurface = surface
+            attachNativeSurfaceAsync(surface)
         }
 
         override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
             surfaceSizeValue = Size(width, height)
             if (width > 0 && height > 0) {
-                withMpv { it.setPropertyString("android-surface-size", "${width}x${height}") }
+                mpvQueue.post("surfaceChanged") {
+                    mpvRef.get()?.setPropertyString("android-surface-size", "${width}x${height}")
+                }
             }
             notifyListeners { it.onSurfaceSizeChanged(width, height) }
         }
 
         override fun surfaceDestroyed(holder: SurfaceHolder) {
-            detachNativeSurface()
+            attachedSurface = null
+            detachNativeSurfaceBounded()
         }
     }
 
@@ -196,11 +290,14 @@ class SiloMpvPlayer(
         }
     }
 
-    init {
-        initMpv()
-    }
+    /**
+     * Ensures a fresh native `MPVLib` instance exists on [mpvQueue].
+     * Called strictly on the [mpvQueue] thread.
+     */
+    private fun ensureMpvOnQueue(): MPVLib? {
+        if (released.get()) return null
+        mpvRef.get()?.let { return it }
 
-    private fun initMpv() {
         val settings = settingsProvider()
         val am = appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val isLowRam = am?.isLowRamDevice == true
@@ -217,14 +314,25 @@ class SiloMpvPlayer(
             isLiveOptimized = isLiveOptimized,
         )
 
+        val configDir = File(appContext.filesDir, "mpv")
+        val cacheDir = File(appContext.cacheDir, "mpv")
+        setupMpvDirectories(configDir, cacheDir)
+
         val instance = runCatching { MPVLib.create(appContext) }.getOrNull()
         if (instance == null) {
             Log.e(TAG, "MPVLib.create() returned null — native libmpv failed to load")
-            return
+            return null
         }
 
-        // Core video/audio output — stay on vo=null until a valid Android Surface attaches.
+        // Suppress verbose ("v") JNI log callbacks that flood event_thread on release builds.
+        runCatching { instance.requestLogMessages("warn") }
+
+        instance.setOptionString("config", "yes")
+        instance.setOptionString("config-dir", configDir.path)
+        instance.setOptionString("gpu-shader-cache-dir", cacheDir.path)
+        instance.setOptionString("icc-cache-dir", cacheDir.path)
         instance.setOptionString("profile", "fast")
+        // Stay on vo=null until attachSurfaceOnQueue() attaches a valid Android Surface.
         instance.setOptionString("vo", "null")
         instance.setOptionString("gpu-context", "android")
         instance.setOptionString("opengl-es", "yes")
@@ -234,16 +342,20 @@ class SiloMpvPlayer(
         instance.setOptionString("ao", "audiotrack,opensles")
         instance.setOptionString("deinterlace", settings.deinterlaceMode.mpvValue)
 
-        // Network resilience — prevent silent mid-stream EOF on proxy idle timeout / Wi-Fi blips.
+        // Network resilience — recover from proxy idle drops / Wi-Fi blips instead of silent EOF.
         instance.setOptionString("tls-verify", "no")
         instance.setOptionString("ytdl", "no")
         instance.setOptionString("network-timeout", "30")
         instance.setOptionString(
             "stream-lavf-o",
-            "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5",
+            if (isLiveOptimized) {
+                "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5"
+            } else {
+                "reconnect=1,reconnect_delay_max=5"
+            },
         )
 
-        // Bounded native cache (safe for 32-bit TV boxes & phones while keeping instant RAM rewind).
+        // Bounded native cache safe for phones & 32-bit TV boxes.
         instance.setOptionString("cache", "yes")
         instance.setOptionString("cache-pause-initial", "yes")
         instance.setOptionString("cache-pause-wait", if (isLiveOptimized) "1" else "2")
@@ -253,7 +365,10 @@ class SiloMpvPlayer(
         instance.setOptionString("hr-seek", "yes")
         instance.setOptionString("hr-seek-framedrop", "yes")
         instance.setOptionString("keep-open", "no")
+        instance.setOptionString("save-position-on-quit", "no")
         instance.setOptionString("sub-auto", "no")
+        instance.setOptionString("sub-scale-with-window", "yes")
+        instance.setOptionString("sub-use-margins", "no")
         instance.setOptionString("sub-font-size", "46")
         instance.setOptionString("sub-ass-override", "no")
         if (settings.audioPassthrough) {
@@ -263,7 +378,7 @@ class SiloMpvPlayer(
         instance.init()
         instance.addObserver(this)
 
-        // Observe integer seconds (1 Hz) instead of double (60 Hz) to prevent JNI event floods.
+        // Observe 1 Hz integer seconds (never 60 Hz double) to prevent JNI event overflow.
         instance.observeProperty("time-pos", MPVLib.MpvFormat.MPV_FORMAT_INT64)
         instance.observeProperty("duration", MPVLib.MpvFormat.MPV_FORMAT_INT64)
         instance.observeProperty("demuxer-cache-time", MPVLib.MpvFormat.MPV_FORMAT_INT64)
@@ -276,18 +391,143 @@ class SiloMpvPlayer(
         instance.observeProperty("sid", MPVLib.MpvFormat.MPV_FORMAT_STRING)
         instance.observeProperty("speed", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
 
+        if (lastAudioDelaySec != 0.0) {
+            instance.setPropertyDouble("audio-delay", lastAudioDelaySec)
+        }
+        if (lastSubtitleDelaySec != 0.0) {
+            instance.setPropertyDouble("sub-delay", lastSubtitleDelaySec)
+        }
+
         mpvRef.set(instance)
+        surfaceAttachedToMpv = false
+        mpvAttachedSurface = null
+
+        // If a valid Android Surface is already mounted (e.g. Live TV zap or PlayerView created
+        // before prepare()), attach it immediately on this same queue thread before loadfile.
+        val surf = attachedSurface
+        if (surf != null && surf.isValid) {
+            attachSurfaceOnQueue(instance, surf)
+        }
+
         Log.i(
             TAG,
-            "MPV initialized (hwdec=${settings.hwdecMode.mpvValue}, deinterlace=${settings.deinterlaceMode.mpvValue}, back=${backMb}MiB, fwd=${forwardMb}MiB, totalRam=${totalRamMb}MiB, live=$isLiveOptimized)",
+            "MPV created fresh (hwdec=${settings.hwdecMode.mpvValue}, deinterlace=${settings.deinterlaceMode.mpvValue}, back=${backMb}MiB, fwd=${forwardMb}MiB, totalRam=${totalRamMb}MiB, live=$isLiveOptimized)",
         )
+        return instance
     }
 
-    private inline fun <T> withMpv(block: (MPVLib) -> T): T? {
-        if (released.get()) return null
-        val instance = mpvRef.get() ?: return null
-        if (released.get()) return null
-        return runCatching { block(instance) }.getOrNull()
+    private fun setupMpvDirectories(configDir: File, cacheDir: File) {
+        runCatching {
+            if (!configDir.exists()) configDir.mkdirs()
+            if (!cacheDir.exists()) cacheDir.mkdirs()
+            val fontsConf = File(configDir, "fonts.conf")
+            if (!fontsConf.exists()) {
+                val fcCache = File(appContext.cacheDir, "fontconfig")
+                if (!fcCache.exists()) fcCache.mkdirs()
+                fontsConf.writeText(
+                    """
+                    <fontconfig>
+                        <dir>/system/fonts/</dir>
+                        <dir>/product/fonts/</dir>
+                        <cachedir>${fcCache.path}</cachedir>
+                        <alias>
+                            <family>serif</family>
+                            <prefer><family>Noto Serif</family></prefer>
+                        </alias>
+                        <alias>
+                            <family>sans-serif</family>
+                            <prefer>
+                                <family>Roboto</family>
+                                <family>Noto Sans</family>
+                            </prefer>
+                        </alias>
+                        <alias>
+                            <family>monospace</family>
+                            <prefer><family>Droid Sans Mono</family></prefer>
+                        </alias>
+                    </fontconfig>
+                    """.trimIndent(),
+                )
+            }
+        }
+    }
+
+    /**
+     * Tears down and destroys the active native `MPVLib` instance cleanly.
+     * Called strictly on the [mpvQueue] thread.
+     */
+    private fun destroyMpvOnQueue() {
+        val instance = mpvRef.getAndSet(null) ?: return
+        runCatching { instance.removeObserver(this) }
+        // Stop decoding while the surface is still valid, then detach surface, then destroy.
+        runCatching { instance.command(arrayOf("stop")) }
+        if (surfaceAttachedToMpv) {
+            runCatching {
+                instance.setOptionString("vo", "null")
+                instance.setOptionString("force-window", "no")
+                instance.detachSurface()
+            }
+            surfaceAttachedToMpv = false
+            mpvAttachedSurface = null
+        }
+        runCatching { instance.destroy() }
+    }
+
+    private fun attachSurfaceOnQueue(instance: MPVLib, surface: Surface) {
+        if (!surface.isValid || released.get()) return
+        if (surfaceAttachedToMpv && mpvAttachedSurface === surface) return
+        if (surfaceAttachedToMpv) {
+            runCatching {
+                instance.setOptionString("vo", "null")
+                instance.setOptionString("force-window", "no")
+                instance.detachSurface()
+            }
+            surfaceAttachedToMpv = false
+            mpvAttachedSurface = null
+        }
+        runCatching {
+            instance.attachSurface(surface)
+            val sz = surfaceSizeValue
+            if (sz.width > 0 && sz.height > 0) {
+                instance.setPropertyString("android-surface-size", "${sz.width}x${sz.height}")
+            }
+            instance.setOptionString("force-window", "yes")
+            instance.setOptionString("vo", "gpu")
+            surfaceAttachedToMpv = true
+            mpvAttachedSurface = surface
+        }.onFailure {
+            Log.e(TAG, "Failed to attach surface to MPV", it)
+            surfaceAttachedToMpv = false
+            mpvAttachedSurface = null
+        }
+    }
+
+    private fun attachNativeSurfaceAsync(surface: Surface) {
+        if (released.get() || !surface.isValid) return
+        mpvQueue.post("attachSurface") {
+            val instance = mpvRef.get() ?: return@post
+            if (attachedSurface === surface && surface.isValid) {
+                attachSurfaceOnQueue(instance, surface)
+            }
+        }
+    }
+
+    private fun detachNativeSurfaceBounded() {
+        if (released.get()) return
+        // Always drain mpvQueue (bounded to 2s) even if mpvRef just became null during an
+        // in-flight stopAndDestroy so Android never destroys ANativeWindow while mpv still uses it.
+        mpvQueue.runBounded(SURFACE_DETACH_TIMEOUT_MS, "detachSurface") {
+            val instance = mpvRef.get()
+            if (instance != null && surfaceAttachedToMpv) {
+                runCatching {
+                    instance.setOptionString("vo", "null")
+                    instance.setOptionString("force-window", "no")
+                    instance.detachSurface()
+                }
+            }
+            surfaceAttachedToMpv = false
+            mpvAttachedSurface = null
+        }
     }
 
     private fun postMain(block: () -> Unit) {
@@ -313,29 +553,41 @@ class SiloMpvPlayer(
     // -------------------------------------------------------------------------
 
     fun setAudioDelayMs(delayMs: Int) {
-        withMpv { it.setPropertyDouble("audio-delay", delayMs / 1000.0) }
+        val sec = delayMs / 1000.0
+        lastAudioDelaySec = sec
+        mpvQueue.post("audio-delay") {
+            mpvRef.get()?.setPropertyDouble("audio-delay", sec)
+        }
     }
 
     fun setSubtitleDelayMs(offsetMs: Int) {
-        withMpv { it.setPropertyDouble("sub-delay", offsetMs / 1000.0) }
+        val sec = offsetMs / 1000.0
+        lastSubtitleDelaySec = sec
+        mpvQueue.post("sub-delay") {
+            mpvRef.get()?.setPropertyDouble("sub-delay", sec)
+        }
     }
 
-    fun readTelemetry(): MpvTelemetrySnapshot = withMpv { m ->
-        MpvTelemetrySnapshot(
-            videoCodec = m.getPropertyString("video-codec")?.takeIf { it.isNotBlank() },
-            hwdec = m.getPropertyString("hwdec-current")?.takeIf { it.isNotBlank() && it != "no" },
-            width = m.getPropertyInt("video-params/dw") ?: videoSizeValue.width,
-            height = m.getPropertyInt("video-params/dh") ?: videoSizeValue.height,
-            fps = (m.getPropertyDouble("estimated-vf-fps") ?: m.getPropertyDouble("container-fps") ?: 0.0).toFloat(),
-            videoBitrateBps = m.getPropertyDouble("video-bitrate")?.takeIf { it > 0.0 },
-            audioCodec = m.getPropertyString("audio-codec-name")?.takeIf { it.isNotBlank() },
-            audioChannels = m.getPropertyInt("audio-params/channel-count") ?: 0,
-            audioSampleRate = m.getPropertyInt("audio-params/samplerate") ?: 0,
-            audioBitrateBps = m.getPropertyDouble("audio-bitrate")?.takeIf { it > 0.0 },
-            forwardCacheSec = (m.getPropertyDouble("demuxer-cache-duration") ?: 0.0).coerceAtLeast(0.0),
-            droppedFrames = m.getPropertyInt("frame-drop-count") ?: 0,
-        )
-    } ?: MpvTelemetrySnapshot()
+    fun readTelemetry(): MpvTelemetrySnapshot {
+        if (released.get() || mpvRef.get() == null) return MpvTelemetrySnapshot()
+        return mpvQueue.read("readTelemetry", timeoutMs = 400L) {
+            val m = mpvRef.get() ?: return@read null
+            MpvTelemetrySnapshot(
+                videoCodec = m.getPropertyString("video-codec")?.takeIf { it.isNotBlank() },
+                hwdec = m.getPropertyString("hwdec-current")?.takeIf { it.isNotBlank() && it != "no" },
+                width = m.getPropertyInt("video-params/dw") ?: videoSizeValue.width,
+                height = m.getPropertyInt("video-params/dh") ?: videoSizeValue.height,
+                fps = (m.getPropertyDouble("estimated-vf-fps") ?: m.getPropertyDouble("container-fps") ?: 0.0).toFloat(),
+                videoBitrateBps = m.getPropertyDouble("video-bitrate")?.takeIf { it > 0.0 },
+                audioCodec = m.getPropertyString("audio-codec-name")?.takeIf { it.isNotBlank() },
+                audioChannels = m.getPropertyInt("audio-params/channel-count") ?: 0,
+                audioSampleRate = m.getPropertyInt("audio-params/samplerate") ?: 0,
+                audioBitrateBps = m.getPropertyDouble("audio-bitrate")?.takeIf { it > 0.0 },
+                forwardCacheSec = (m.getPropertyDouble("demuxer-cache-duration") ?: 0.0).coerceAtLeast(0.0),
+                droppedFrames = m.getPropertyInt("frame-drop-count") ?: 0,
+            )
+        } ?: MpvTelemetrySnapshot()
+    }
 
     // -------------------------------------------------------------------------
     // MPVLib.EventObserver callbacks (invoked on mpv's native event thread).
@@ -344,7 +596,9 @@ class SiloMpvPlayer(
 
     override fun event(eventId: Int) {
         if (released.get()) return
+        val gen = activeLoadGeneration
         postMain {
+            if (gen != activeLoadGeneration || mpvRef.get() == null) return@postMain
             when (eventId) {
                 MPVLib.MpvEvent.MPV_EVENT_START_FILE -> {
                     sidecarsMountedForItem = false
@@ -355,7 +609,7 @@ class SiloMpvPlayer(
                 }
                 MPVLib.MpvEvent.MPV_EVENT_FILE_LOADED -> {
                     mountPendingSidecarSubtitles()
-                    refreshTracksFromMpv()
+                    refreshTracksAsync(gen)
                     isLoadingValue = false
                     updatePlaybackState(Player.STATE_READY)
                     notifyListeners {
@@ -365,11 +619,18 @@ class SiloMpvPlayer(
                     }
                 }
                 MPVLib.MpvEvent.MPV_EVENT_VIDEO_RECONFIG -> {
-                    val w = withMpv { it.getPropertyInt("video-params/dw") } ?: 0
-                    val h = withMpv { it.getPropertyInt("video-params/dh") } ?: 0
-                    if (w > 0 && h > 0) {
-                        updateVideoSize(w, h)
-                        notifyListeners { it.onRenderedFirstFrame() }
+                    mpvQueue.post("videoReconfig") {
+                        val m = mpvRef.get() ?: return@post
+                        val w = m.getPropertyInt("video-params/dw") ?: 0
+                        val h = m.getPropertyInt("video-params/dh") ?: 0
+                        if (w > 0 && h > 0) {
+                            postMain {
+                                if (gen == activeLoadGeneration) {
+                                    updateVideoSize(w, h)
+                                    notifyListeners { it.onRenderedFirstFrame() }
+                                }
+                            }
+                        }
                     }
                 }
                 MPVLib.MpvEvent.MPV_EVENT_PLAYBACK_RESTART -> {
@@ -386,8 +647,7 @@ class SiloMpvPlayer(
         if (released.get()) return
         val generationAtEnd = activeLoadGeneration
         postMain {
-            // Ignore stale STOP/EOF events from an item we already replaced via loadfile.
-            if (generationAtEnd != activeLoadGeneration) return@postMain
+            if (generationAtEnd != activeLoadGeneration || mpvRef.get() == null) return@postMain
             when (reason) {
                 MPVLib.MpvEndFileReason.MPV_END_FILE_REASON_EOF -> {
                     if (currentItemIndex + 1 < mediaItems.size) {
@@ -404,7 +664,7 @@ class SiloMpvPlayer(
                     if (!isLiveOptimized && resumeMs > 0L && authRecoveryAttemptsForItem < 1) {
                         authRecoveryAttemptsForItem++
                         val expectedGen = activeLoadGeneration
-                        Log.i(TAG, "MPV mid-stream error (code $error) at ${resumeMs}ms — attempting auth refresh & silent reload")
+                        Log.i(TAG, "MPV mid-stream error (code $error) at ${resumeMs}ms — refreshing auth & reloading")
                         authRefreshExecutor.execute {
                             runCatching { onAuthRefreshNeeded?.invoke() }
                             postMain {
@@ -459,19 +719,19 @@ class SiloMpvPlayer(
             }
             "video-params/dw" -> {
                 if (value > 0L) {
-                    postMain {
-                        val h = videoSizeValue.height.takeIf { it > 0 }
-                            ?: (withMpv { it.getPropertyInt("video-params/dh") } ?: 0)
-                        if (h > 0) updateVideoSize(value.toInt(), h)
+                    val gen = activeLoadGeneration
+                    val curH = videoSizeValue.height
+                    if (curH > 0) {
+                        postMain { if (gen == activeLoadGeneration) updateVideoSize(value.toInt(), curH) }
                     }
                 }
             }
             "video-params/dh" -> {
                 if (value > 0L) {
-                    postMain {
-                        val w = videoSizeValue.width.takeIf { it > 0 }
-                            ?: (withMpv { it.getPropertyInt("video-params/dw") } ?: 0)
-                        if (w > 0) updateVideoSize(w, value.toInt())
+                    val gen = activeLoadGeneration
+                    val curW = videoSizeValue.width
+                    if (curW > 0) {
+                        postMain { if (gen == activeLoadGeneration) updateVideoSize(curW, value.toInt()) }
                     }
                 }
             }
@@ -495,7 +755,9 @@ class SiloMpvPlayer(
 
     override fun eventProperty(property: String, value: Boolean) {
         if (released.get()) return
+        val gen = activeLoadGeneration
         postMain {
+            if (gen != activeLoadGeneration) return@postMain
             when (property) {
                 "paused-for-cache" -> {
                     pausedForCacheValue = value
@@ -530,7 +792,10 @@ class SiloMpvPlayer(
     override fun eventProperty(property: String, value: String) {
         if (released.get()) return
         when (property) {
-            "aid", "sid" -> postMain { refreshTracksFromMpv() }
+            "aid", "sid" -> {
+                val gen = activeLoadGeneration
+                postMain { refreshTracksAsync(gen) }
+            }
         }
     }
 
@@ -558,14 +823,20 @@ class SiloMpvPlayer(
         }
     }
 
-    private fun refreshTracksFromMpv() {
-        val parsed = withMpv { readTracksFromMpv(it) } ?: return
+    private fun refreshTracksAsync(expectedGeneration: Long) {
         val sidecars = mediaItems.getOrNull(currentItemIndex)?.localConfiguration?.subtitleConfigurations.orEmpty()
-        val (built, idMap) = buildMedia3TracksWithIdMap(parsed, sidecars)
-        formatIdToMpvTrackId.clear()
-        formatIdToMpvTrackId.putAll(idMap)
-        currentTracksValue = built
-        notifyListeners { it.onTracksChanged(built) }
+        mpvQueue.post("refreshTracks") {
+            val m = mpvRef.get() ?: return@post
+            val parsed = readTracksFromMpv(m)
+            val (built, idMap) = buildMedia3TracksWithIdMap(parsed, sidecars)
+            postMain {
+                if (expectedGeneration != activeLoadGeneration) return@postMain
+                formatIdToMpvTrackId.clear()
+                formatIdToMpvTrackId.putAll(idMap)
+                currentTracksValue = built
+                notifyListeners { it.onTracksChanged(built) }
+            }
+        }
     }
 
     private fun readTracksFromMpv(m: MPVLib): List<MpvTrackInfo> {
@@ -601,14 +872,20 @@ class SiloMpvPlayer(
         val subs = item.localConfiguration?.subtitleConfigurations.orEmpty()
         if (subs.isEmpty()) return
         sidecarsMountedForItem = true
-        for (sub in subs) {
+        val commands = subs.mapNotNull { sub ->
             val uriStr = sub.uri.toString()
-            if (uriStr.isBlank()) continue
+            if (uriStr.isBlank()) return@mapNotNull null
             val title = sub.label.orEmpty()
             val lang = sub.language.orEmpty()
             val mode = if (sub.selectionFlags and C.SELECTION_FLAG_DEFAULT != 0) "select" else "auto"
-            withMpv {
-                it.command(arrayOf("sub-add", uriStr, mode, title, lang))
+            arrayOf("sub-add", uriStr, mode, title, lang)
+        }
+        if (commands.isNotEmpty()) {
+            mpvQueue.post("sub-add") {
+                val m = mpvRef.get() ?: return@post
+                for (cmd in commands) {
+                    m.command(cmd)
+                }
             }
         }
     }
@@ -621,6 +898,7 @@ class SiloMpvPlayer(
         val uri = item.localConfiguration?.uri ?: return
         val url = uri.toString()
 
+        needsLoad = false
         activeLoadGeneration++
         if (!isRecoveryReload) {
             authRecoveryAttemptsForItem = 0
@@ -636,35 +914,33 @@ class SiloMpvPlayer(
         isLoadingValue = true
         updatePlaybackState(Player.STATE_BUFFERING)
 
-        val headers = runCatching { httpHeadersResolver(uri) }.getOrDefault(emptyMap())
-        val (userAgent, referer, headerFields) = formatMpvHttpHeaders(headers)
+        val playNow = playWhenReadyValue
+        val speedNow = playbackParamsValue.speed.toDouble()
+        val volPct = (volumeValue.coerceIn(0f, 1f) * 100.0)
+        mpvPausedValue = !playNow
 
-        withMpv { m ->
+        mpvQueue.post("loadfile") {
+            val headers = runCatching { httpHeadersResolver(uri) }.getOrDefault(emptyMap())
+            val (userAgent, referer, headerFields) = formatMpvHttpHeaders(headers)
+            val m = ensureMpvOnQueue() ?: return@post
             val settings = settingsProvider()
-            m.setPropertyString("hwdec", settings.hwdecMode.mpvValue)
-            m.setPropertyString("deinterlace", settings.deinterlaceMode.mpvValue)
-            m.setPropertyString("user-agent", userAgent ?: "Silo-Android-MPV/1.0")
-            m.setPropertyString("referrer", referer ?: "")
-            m.setPropertyString("http-header-fields", headerFields)
-            if (surfaceAttachedToMpv) {
-                m.setPropertyString("vo", "gpu")
-                m.setPropertyString("vid", "auto")
-            } else {
-                m.setPropertyString("vo", "null")
-                m.setPropertyString("vid", "no")
-            }
+            m.setOptionString("hwdec", settings.hwdecMode.mpvValue)
+            m.setOptionString("deinterlace", settings.deinterlaceMode.mpvValue)
+            m.setOptionString("user-agent", userAgent ?: "Silo-Android-MPV/1.0")
+            m.setOptionString("referrer", referer ?: "")
+            m.setOptionString("http-header-fields", headerFields)
             if (startPositionMs > 0L && !isLiveOptimized) {
-                m.setPropertyString("start", "+${startPositionMs / 1000.0}")
+                m.setOptionString("start", "+${startPositionMs / 1000.0}")
             } else {
-                m.setPropertyString("start", "none")
+                m.setOptionString("start", "none")
             }
-            mpvPausedValue = !playWhenReadyValue
-            m.setPropertyBoolean("pause", !playWhenReadyValue)
-            m.setPropertyDouble("speed", playbackParamsValue.speed.toDouble())
+            m.setPropertyDouble("volume", volPct)
+            m.setPropertyDouble("speed", speedNow)
+            m.setPropertyBoolean("pause", !playNow)
             m.command(arrayOf("loadfile", url, "replace"))
         }
 
-        if (playWhenReadyValue) requestAudioFocusIfNeeded()
+        if (playNow) requestAudioFocusIfNeeded()
         if (!isRecoveryReload) {
             notifyListeners {
                 it.onMediaItemTransition(item, Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED)
@@ -672,41 +948,6 @@ class SiloMpvPlayer(
                 it.onTimelineChanged(currentTimeline, Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED)
             }
         }
-    }
-
-    private fun attachNativeSurface(surface: Surface) {
-        if (released.get() || !surface.isValid) return
-        val instance = mpvRef.get() ?: return
-        if (attachedSurface === surface && surfaceAttachedToMpv) return
-        attachedSurface = surface
-        runCatching {
-            instance.attachSurface(surface)
-            val sz = surfaceSizeValue
-            if (sz.width > 0 && sz.height > 0) {
-                instance.setPropertyString("android-surface-size", "${sz.width}x${sz.height}")
-            }
-            instance.setPropertyString("force-window", "yes")
-            instance.setPropertyString("vo", "gpu")
-            instance.setPropertyString("vid", "auto")
-            surfaceAttachedToMpv = true
-        }.onFailure {
-            Log.e(TAG, "Failed to attach surface to MPV", it)
-            surfaceAttachedToMpv = false
-        }
-    }
-
-    private fun detachNativeSurface() {
-        val instance = mpvRef.get()
-        if (instance != null && surfaceAttachedToMpv && !released.get()) {
-            runCatching {
-                instance.setPropertyString("vo", "null")
-                instance.setPropertyString("vid", "no")
-                instance.setPropertyString("force-window", "no")
-                instance.detachSurface()
-            }
-        }
-        surfaceAttachedToMpv = false
-        attachedSurface = null
     }
 
     private fun requestAudioFocusIfNeeded(): Boolean {
@@ -749,7 +990,7 @@ class SiloMpvPlayer(
 
     private fun setMpvVolumeInternal(volume: Float) {
         val pct = (volume.coerceIn(0f, 1f) * 100.0)
-        withMpv { it.setPropertyDouble("volume", pct) }
+        mpvQueue.post("volume") { mpvRef.get()?.setPropertyDouble("volume", pct) }
     }
 
     // -------------------------------------------------------------------------
@@ -815,12 +1056,17 @@ class SiloMpvPlayer(
         this.mediaItems.addAll(mediaItems)
         currentItemIndex = startIndex.coerceIn(0, (mediaItems.size - 1).coerceAtLeast(0))
         pendingStartPositionMs = startPositionMs
+        needsLoad = this.mediaItems.isNotEmpty()
         playerErrorValue = null
         notifyListeners {
             it.onTimelineChanged(currentTimeline, Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED)
         }
-        if (isPrepared && this.mediaItems.isNotEmpty()) {
-            loadCurrentMediaItem(if (startPositionMs == C.TIME_UNSET) 0L else startPositionMs)
+        // Only auto-load if already prepared AND actively playing/ready; if caller immediately
+        // calls prepare() right after setMediaItem(), needsLoad == false avoids double loadfile!
+        if (isPrepared && needsLoad) {
+            val start = if (pendingStartPositionMs == C.TIME_UNSET) 0L else pendingStartPositionMs
+            pendingStartPositionMs = C.TIME_UNSET
+            loadCurrentMediaItem(start)
         }
     }
 
@@ -875,7 +1121,7 @@ class SiloMpvPlayer(
 
     override fun prepare() {
         isPrepared = true
-        if (mediaItems.isNotEmpty()) {
+        if (mediaItems.isNotEmpty() && (needsLoad || mpvRef.get() == null)) {
             val start = if (pendingStartPositionMs == C.TIME_UNSET) 0L else pendingStartPositionMs
             pendingStartPositionMs = C.TIME_UNSET
             loadCurrentMediaItem(start)
@@ -891,14 +1137,14 @@ class SiloMpvPlayer(
     override fun setPlayWhenReady(playWhenReady: Boolean) {
         if (playWhenReadyValue == playWhenReady) {
             mpvPausedValue = !playWhenReady
-            withMpv { it.setPropertyBoolean("pause", !playWhenReady) }
+            mpvQueue.post("pause=$playWhenReady") { mpvRef.get()?.setPropertyBoolean("pause", !playWhenReady) }
             return
         }
         val prevPlaying = isCurrentlyPlayingInternal()
         playWhenReadyValue = playWhenReady
         mpvPausedValue = !playWhenReady
         if (playWhenReady) requestAudioFocusIfNeeded()
-        withMpv { it.setPropertyBoolean("pause", !playWhenReady) }
+        mpvQueue.post("pause=$playWhenReady") { mpvRef.get()?.setPropertyBoolean("pause", !playWhenReady) }
         val nowPlaying = isCurrentlyPlayingInternal()
         notifyListeners {
             it.onPlayWhenReadyChanged(playWhenReady, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
@@ -910,8 +1156,8 @@ class SiloMpvPlayer(
 
     override fun setRepeatMode(repeatMode: Int) {
         repeatModeValue = repeatMode
-        withMpv {
-            it.setPropertyString("loop-file", if (repeatMode == Player.REPEAT_MODE_ONE) "inf" else "no")
+        mpvQueue.post("loop-file") {
+            mpvRef.get()?.setPropertyString("loop-file", if (repeatMode == Player.REPEAT_MODE_ONE) "inf" else "no")
         }
         notifyListeners { it.onRepeatModeChanged(repeatMode) }
     }
@@ -946,14 +1192,14 @@ class SiloMpvPlayer(
                 loadCurrentMediaItem(0L)
             } else {
                 positionMsValue = 0L
-                withMpv { it.command(arrayOf("seek", "0", "absolute")) }
+                mpvQueue.post("seek0") { mpvRef.get()?.command(arrayOf("seek", "0", "absolute")) }
             }
             return
         }
         val targetMs = positionMs.coerceAtLeast(0L)
         positionMsValue = targetMs
-        withMpv {
-            it.command(arrayOf("seek", (targetMs / 1000.0).toString(), "absolute"))
+        mpvQueue.post("seek") {
+            mpvRef.get()?.command(arrayOf("seek", (targetMs / 1000.0).toString(), "absolute"))
         }
         val oldPi = Player.PositionInfo(
             null, currentItemIndex, mediaItems.getOrNull(currentItemIndex), null, currentItemIndex,
@@ -976,7 +1222,9 @@ class SiloMpvPlayer(
 
     override fun setPlaybackParameters(playbackParameters: PlaybackParameters) {
         playbackParamsValue = playbackParameters
-        withMpv { it.setPropertyDouble("speed", playbackParameters.speed.toDouble()) }
+        mpvQueue.post("speed") {
+            mpvRef.get()?.setPropertyDouble("speed", playbackParameters.speed.toDouble())
+        }
         notifyListeners { it.onPlaybackParametersChanged(playbackParameters) }
     }
 
@@ -985,10 +1233,17 @@ class SiloMpvPlayer(
     override fun stop() {
         activeLoadGeneration++
         isPrepared = false
+        needsLoad = false
         isLoadingValue = false
         pausedForCacheValue = false
-        withMpv { it.command(arrayOf("stop")) }
+        videoSizeValue = VideoSize.UNKNOWN
+        currentTracksValue = Tracks.EMPTY
+        formatIdToMpvTrackId.clear()
         abandonAudioFocus()
+        // Destroy the native MPV instance on stop so the next playback session gets a
+        // 100% clean EGL/VO/decoder state (fixes 2nd-file Android EGL surface crashes
+        // and releases all native memory when idle).
+        mpvQueue.post("stopAndDestroy") { destroyMpvOnQueue() }
         updatePlaybackState(Player.STATE_IDLE)
         notifyListeners { it.onIsLoadingChanged(false) }
     }
@@ -999,22 +1254,8 @@ class SiloMpvPlayer(
         attachedSurfaceHolder?.removeCallback(surfaceCallback)
         attachedSurfaceHolder = null
         attachedSurfaceView = null
-        val instance = mpvRef.getAndSet(null)
-        if (instance != null) {
-            runCatching {
-                instance.removeObserver(this)
-                if (surfaceAttachedToMpv) {
-                    instance.setPropertyString("vo", "null")
-                    instance.setPropertyString("vid", "no")
-                    instance.setPropertyString("force-window", "no")
-                    instance.detachSurface()
-                }
-                instance.command(arrayOf("stop"))
-                instance.destroy()
-            }
-        }
-        surfaceAttachedToMpv = false
         attachedSurface = null
+        mpvQueue.close { destroyMpvOnQueue() }
         authRefreshExecutor.shutdownNow()
         formatIdToMpvTrackId.clear()
         mainHandler.removeCallbacksAndMessages(null)
@@ -1029,37 +1270,38 @@ class SiloMpvPlayer(
         trackSelectionParamsValue = parameters
 
         val textDisabled = C.TRACK_TYPE_TEXT in parameters.disabledTrackTypes
-        if (textDisabled) {
-            withMpv { it.setPropertyString("sid", "no") }
+        val textMpvId = if (textDisabled) {
+            "no"
         } else {
             val textOverride = parameters.overrides.values.firstOrNull { it.type == C.TRACK_TYPE_TEXT }
-            if (textOverride != null) {
-                val trackIdx = textOverride.trackIndices.firstOrNull() ?: 0
-                val fmtId = textOverride.mediaTrackGroup.getFormat(trackIdx).id
-                val mpvId = fmtId?.let { formatIdToMpvTrackId[it] } ?: extractMpvTrackId(fmtId)
-                mpvId?.let { id ->
-                    withMpv { it.setPropertyString("sid", id) }
-                }
+            textOverride?.let { ov ->
+                val fmtId = ov.mediaTrackGroup.getFormat(ov.trackIndices.firstOrNull() ?: 0).id
+                fmtId?.let { formatIdToMpvTrackId[it] } ?: extractMpvTrackId(fmtId)
             }
         }
 
         val audioDisabled = C.TRACK_TYPE_AUDIO in parameters.disabledTrackTypes
-        if (audioDisabled) {
-            withMpv { it.setPropertyString("aid", "no") }
+        val audioMpvId = if (audioDisabled) {
+            "no"
         } else {
             val audioOverride = parameters.overrides.values.firstOrNull { it.type == C.TRACK_TYPE_AUDIO }
-            if (audioOverride != null) {
-                val trackIdx = audioOverride.trackIndices.firstOrNull() ?: 0
-                val fmtId = audioOverride.mediaTrackGroup.getFormat(trackIdx).id
-                val mpvId = fmtId?.let { formatIdToMpvTrackId[it] } ?: extractMpvTrackId(fmtId)
-                mpvId?.let { id ->
-                    withMpv { it.setPropertyString("aid", id) }
-                }
+            audioOverride?.let { ov ->
+                val fmtId = ov.mediaTrackGroup.getFormat(ov.trackIndices.firstOrNull() ?: 0).id
+                fmtId?.let { formatIdToMpvTrackId[it] } ?: extractMpvTrackId(fmtId)
+            }
+        }
+
+        if (textMpvId != null || audioMpvId != null) {
+            val gen = activeLoadGeneration
+            mpvQueue.post("selectTracks") {
+                val m = mpvRef.get() ?: return@post
+                textMpvId?.let { m.setPropertyString("sid", it) }
+                audioMpvId?.let { m.setPropertyString("aid", it) }
+                postMain { refreshTracksAsync(gen) }
             }
         }
 
         notifyListeners { it.onTrackSelectionParametersChanged(parameters) }
-        postMain { refreshTracksFromMpv() }
     }
 
     override fun getMediaMetadata(): MediaMetadata =
@@ -1131,7 +1373,8 @@ class SiloMpvPlayer(
         attachedSurfaceHolder?.removeCallback(surfaceCallback)
         attachedSurfaceHolder = null
         attachedSurfaceView = null
-        detachNativeSurface()
+        attachedSurface = null
+        detachNativeSurfaceBounded()
     }
 
     override fun clearVideoSurface(surface: Surface?) {
@@ -1144,10 +1387,11 @@ class SiloMpvPlayer(
         attachedSurfaceHolder?.removeCallback(surfaceCallback)
         attachedSurfaceHolder = null
         attachedSurfaceView = null
+        attachedSurface = surface
         if (surface == null) {
-            detachNativeSurface()
+            detachNativeSurfaceBounded()
         } else {
-            attachNativeSurface(surface)
+            attachNativeSurfaceAsync(surface)
         }
     }
 
@@ -1156,18 +1400,22 @@ class SiloMpvPlayer(
         attachedSurfaceHolder?.removeCallback(surfaceCallback)
         attachedSurfaceHolder = surfaceHolder
         if (surfaceHolder == null) {
-            detachNativeSurface()
+            attachedSurface = null
+            detachNativeSurfaceBounded()
             return
         }
         surfaceHolder.addCallback(surfaceCallback)
         val surface = surfaceHolder.surface
+        val rect = surfaceHolder.surfaceFrame
+        if (rect.width() > 0 && rect.height() > 0) {
+            surfaceSizeValue = Size(rect.width(), rect.height())
+        }
         if (surface != null && surface.isValid) {
-            attachNativeSurface(surface)
-            val rect = surfaceHolder.surfaceFrame
-            if (rect.width() > 0 && rect.height() > 0) {
-                surfaceSizeValue = Size(rect.width(), rect.height())
-                withMpv { it.setPropertyString("android-surface-size", "${rect.width()}x${rect.height()}") }
-            }
+            attachedSurface = surface
+            attachNativeSurfaceAsync(surface)
+        } else {
+            attachedSurface = null
+            detachNativeSurfaceBounded()
         }
     }
 
@@ -1238,15 +1486,11 @@ class SiloMpvPlayer(
 
     companion object {
         private const val TAG = "SiloMpvPlayer"
+        private const val SURFACE_DETACH_TIMEOUT_MS = 2_000L
 
         /** `dev.jdtech.mpv:libmpv` targets Android 8.0+ (API 26); fall back to ExoPlayer on API 24-25. */
         fun isSupportedOnDevice(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
 
-        /**
-         * Bounds native libmpv demuxer cache (`demuxer-max-back-bytes`, `demuxer-max-bytes`)
-         * to safe ceilings for the device's physical RAM so large VOD streams never trigger
-         * native OOM / LMK kills on phones or 32-bit Android TV boxes.
-         */
         internal fun computeSafeCacheBudgetMb(
             requestedBackMb: Int,
             totalRamMb: Int,
@@ -1269,10 +1513,6 @@ class SiloMpvPlayer(
             return backMb to forwardMb
         }
 
-        /**
-         * Splits a header map into `(userAgent, referer, commaSeparatedOtherHeaders)`
-         * suitable for mpv's `user-agent`, `referrer`, and `http-header-fields` options.
-         */
         internal fun formatMpvHttpHeaders(headers: Map<String, String>): Triple<String?, String?, String> {
             var userAgent: String? = null
             var referer: String? = null

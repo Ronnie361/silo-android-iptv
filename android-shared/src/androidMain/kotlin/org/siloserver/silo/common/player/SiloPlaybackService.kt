@@ -272,7 +272,7 @@ class SiloPlaybackService : MediaSessionService() {
             },
             needsCueReparseNow = {
                 val p = activePlayer
-                p != null && shouldReprepareForSubtitleSync(
+                p != null && p !is SiloMpvPlayer && shouldReprepareForSubtitleSync(
                     player = p,
                     libassRenderingSelectedTrack = libassBridge.isRenderingSelectedTrack(),
                 )
