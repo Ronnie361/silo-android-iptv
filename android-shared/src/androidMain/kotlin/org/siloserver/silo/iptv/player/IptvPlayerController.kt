@@ -224,7 +224,7 @@ class IptvPlayerController(
 
     private fun ensurePlayerForSettings(bufferSize: IptvBufferSize, mpvSettings: MpvSettings): Player {
         latestMpvSettings = mpvSettings
-        val useMpv = mpvSettings.iptvUseMpv
+        val useMpv = mpvSettings.iptvUseMpv && SiloMpvPlayer.isSupportedOnDevice()
         val existing = _player
         if (existing != null && activeEngineIsMpv == useMpv && (useMpv || lastBufferSize == bufferSize)) {
             return existing

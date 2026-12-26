@@ -2,6 +2,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
+    <!-- IPTV-HOOK: libmpv targets API 26+; runtime-gated to API 26+ with ExoPlayer fallback on API 24-25. -->
+    <uses-sdk tools:overrideLibrary="dev.jdtech.mpv" />
+
     <!-- Phone and TV share one Play listing under the same applicationId.
          Requiring a touchscreen excludes this build from Android TV devices
          (which have none), so TVs only ever receive the leanback TV build. -->

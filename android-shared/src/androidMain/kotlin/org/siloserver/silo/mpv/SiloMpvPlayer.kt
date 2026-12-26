@@ -1132,6 +1132,9 @@ class SiloMpvPlayer(
         private const val TAG = "SiloMpvPlayer"
         private val trackJson = Json { ignoreUnknownKeys = true; isLenient = true }
 
+        /** `dev.jdtech.mpv:libmpv` targets Android 8.0+ (API 26); fall back to ExoPlayer on API 24-25. */
+        fun isSupportedOnDevice(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+
         /**
          * Splits a header map into `(userAgent, referer, commaSeparatedOtherHeaders)`
          * suitable for mpv's `user-agent`, `referrer`, and `http-header-fields` options.

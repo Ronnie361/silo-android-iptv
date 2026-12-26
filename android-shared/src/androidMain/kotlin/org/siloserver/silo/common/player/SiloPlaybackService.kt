@@ -168,7 +168,7 @@ class SiloPlaybackService : MediaSessionService() {
         scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
         latestMpvSettings = runCatching { runBlocking { mpvSettingsStore.current() } }.getOrDefault(MpvSettings())
-        activePlayerIsMpv = latestMpvSettings.vodUseMpv
+        activePlayerIsMpv = latestMpvSettings.vodUseMpv && SiloMpvPlayer.isSupportedOnDevice()
         val player = createPlaybackPlayer(useMpv = activePlayerIsMpv)
         if (player is ExoPlayer) {
             player.addAnalyticsListener(analyticsListener)
@@ -325,8 +325,9 @@ class SiloPlaybackService : MediaSessionService() {
         mpvEngineJob = scope.launch {
             mpvSettingsStore.settings.collect { settings ->
                 latestMpvSettings = settings
-                if (settings.vodUseMpv != activePlayerIsMpv) {
-                    swapPlaybackEngine(useMpv = settings.vodUseMpv)
+                val wantMpv = settings.vodUseMpv && SiloMpvPlayer.isSupportedOnDevice()
+                if (wantMpv != activePlayerIsMpv) {
+                    swapPlaybackEngine(useMpv = wantMpv)
                 }
             }
         }
