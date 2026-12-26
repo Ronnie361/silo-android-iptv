@@ -135,6 +135,9 @@ dependencies {
     // (libgojni.so), from silo-direct's GitHub release.
     implementation(libs.silo.direct)
 
+    // IPTV-HOOK: libmpv native engine (arm64-v8a, armeabi-v7a, x86, x86_64)
+    api(libs.libmpv)
+
     // Coroutines
     implementation(libs.kotlinx.coroutines.android)
 

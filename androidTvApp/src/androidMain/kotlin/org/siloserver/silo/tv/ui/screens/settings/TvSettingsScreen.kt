@@ -1668,6 +1668,10 @@ private fun TvPlaybackSettingsPane(
                 )
             }
         }
+        // IPTV-HOOK: Optional built-in libmpv engine for Silo VOD & Live TV
+        item {
+            TvMpvPlayerEngineGroup()
+        }
         if (state.hasPlaybackOverrides) {
             item {
                 SettingsGroup(title = stringResource(CommonR.string.settings_section_reset)) {

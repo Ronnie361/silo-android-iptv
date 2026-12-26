@@ -30,5 +30,10 @@ Run `git grep -n "IPTV-HOOK"` to locate every single line added to upstream file
 | 9 | `androidApp/.../ui/screens/MainScreen.kt` | Insert `Tab.LiveTv` into visible tabs and render `IptvPhoneRootScreen()` |
 | 10 | `androidApp/.../ui/navigation/AppNavigation.kt` | Register `composable(Route.LiveTv.route)` and tab-bar route sets |
 | 11 | `android-shared/.../common/player/SiloLoadControl.kt` | Enable adaptive in-RAM back-buffer (up to 60s, keyframe-aligned) for seamless instant VOD rewind |
+| 12 | `gradle/libs.versions.toml`, `gradle/verification-metadata.xml`, `*/gradle.lockfile`, `android-shared/build.gradle.kts`, `androidApp/build.gradle.kts`, `androidTvApp/build.gradle.kts` | Add `dev.jdtech.mpv:libmpv:1.1.0` & `pickFirsts += "**/libc++_shared.so"` |
+| 13 | `android-shared/.../common/player/SiloPlayerFactory.kt` | Add `createMpvPlayer` & `resolveHttpHeadersForMpv` for authenticated Silo VOD streams |
+| 14 | `android-shared/.../common/player/SiloPlaybackService.kt` | Support optional `SiloMpvPlayer` engine & live ExoPlayer ↔ MPV hot-swap |
+| 15 | `androidApp/.../ui/screens/settings/SettingsPages.kt` | Add `MpvPlayerEngineSection()` in Phone Playback Settings |
+| 16 | `androidTvApp/.../ui/screens/settings/TvSettingsScreen.kt` | Add `TvMpvPlayerEngineGroup()` in Android TV Playback Settings |
 
 No existing Silo VOD playback, `SiloDatabase` schemas, `gradle.lockfile`, or `strings_catalog.xml` files are modified.

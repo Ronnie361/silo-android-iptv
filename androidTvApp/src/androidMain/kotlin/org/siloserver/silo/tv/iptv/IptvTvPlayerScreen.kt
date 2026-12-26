@@ -49,6 +49,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -192,25 +193,27 @@ fun IptvTvPlayerScreen(
             },
     ) {
         // Video surface
-        AndroidView(
-            factory = { ctx ->
-                PlayerView(ctx).apply {
-                    useController = false
-                    keepScreenOn = true
-                    layoutParams = ViewGroup.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                    )
-                    player = controller.player
-                }
-            },
-            update = { view ->
-                if (view.player !== controller.player) {
-                    view.player = controller.player
-                }
-            },
-            modifier = Modifier.fillMaxSize(),
-        )
+        key(state.playerGeneration) {
+            AndroidView(
+                factory = { ctx ->
+                    PlayerView(ctx).apply {
+                        useController = false
+                        keepScreenOn = true
+                        layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                        )
+                        player = controller.player
+                    }
+                },
+                update = { view ->
+                    if (view.player !== controller.player) {
+                        view.player = controller.player
+                    }
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
 
         // Buffering / Reconnecting / Error indicator
         if (state.phase == IptvPlaybackPhase.CONNECTING ||

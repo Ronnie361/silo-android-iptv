@@ -567,6 +567,11 @@ private fun SettingsPlaybackHost(
             }
         }
 
+        // IPTV-HOOK: Optional built-in libmpv engine for Silo VOD & Live TV
+        item(key = "mpv-engine") {
+            MpvPlayerEngineSection()
+        }
+
         if (state.hasPlaybackOverrides) {
             item(key = "reset") {
                 PlaybackResetSection(onResetPlaybackOverrides = viewModel::resetPlaybackOverrides)

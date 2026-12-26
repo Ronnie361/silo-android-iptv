@@ -68,6 +68,9 @@ import org.siloserver.silo.common.player.subtitle.StreamingWebvttExtractor
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.runBlocking
+import org.siloserver.silo.mpv.MpvSettings
+import org.siloserver.silo.mpv.SiloMpvPlayer
 import org.siloserver.silo.common.player.video.SiloMediaCodecVideoRenderer
 import org.siloserver.silo.libass.LibassBridge
 import org.siloserver.silo.model.playback.AudioPassthroughCapabilities
@@ -621,6 +624,35 @@ class SiloPlayerFactory(
             libassBridge.initialize(player)
             player.addListener(loadControl.playingListener)
         }
+    }
+
+    // IPTV-HOOK: Create an optional libmpv-backed Media3 Player for Silo VOD
+    // sharing the exact same Silo auth/header resolution as ExoPlayer.
+    fun createMpvPlayer(settingsProvider: () -> MpvSettings): SiloMpvPlayer =
+        SiloMpvPlayer(
+            context = context,
+            settingsProvider = settingsProvider,
+            httpHeadersResolver = ::resolveHttpHeadersForMpv,
+            isLiveOptimized = false,
+            handleAudioFocus = true,
+            seekBackIncrementMs = 10_000L,
+            seekForwardIncrementMs = 30_000L,
+        )
+
+    private fun resolveHttpHeadersForMpv(uri: android.net.Uri): Map<String, String> {
+        val scheme = uri.scheme?.lowercase()
+        if (scheme != "http" && scheme != "https") return emptyMap()
+        val snapshot = runCatching { runBlocking { mediaAuthSession.snapshot() } }.getOrNull()
+        val explicit = requestHeadersFor(uri)
+        if (snapshot == null) return explicit
+        return authenticatedHeadersFor(
+            serverUrl = snapshot.serverUrl,
+            requestUrl = uri.toString(),
+            sessionHeaders = snapshot.asRequestHeaders(),
+            explicitHeaders = explicit,
+            authorizedOrigin = authorizedMediaOrigin,
+            sessionScope = snapshot.authScope,
+        )
     }
 
     /** Releases the player first so render/loader threads stop before native libass teardown. */
