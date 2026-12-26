@@ -179,6 +179,7 @@ class IptvPlayerController(
                 bufferSize.playbackStartMs,
                 bufferSize.rebufferMs,
             )
+            .setBackBuffer(30_000, true)
             .build()
 
         val audioAttributes = AudioAttributes.Builder()

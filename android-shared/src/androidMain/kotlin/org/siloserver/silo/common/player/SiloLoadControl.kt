@@ -42,7 +42,7 @@ class SiloLoadControl(
     policy.prioritizeTimeOverSizeThresholds,
     policy.prioritizeTimeOverSizeThresholds,
     0,
-    false,
+    true, // IPTV-HOOK: retain back-buffer from keyframe for seamless instant rewind
 ) {
     @Volatile private var depthMs: Int = policy.minBufferMs
     @Volatile private var targetBytes: Int = policy.targetBufferBytes
@@ -74,6 +74,14 @@ class SiloLoadControl(
 
     /** The forward buffer the memory budget currently affords, in ms. */
     internal fun currentDepthMs(): Int = depthMs
+
+    // IPTV-HOOK: Dynamic heap-safe back-buffer so rewinding VOD stays in RAM (zero network wait)
+    // without ever starving forward buffering on high-bitrate 4K remuxes or small-RAM TV boxes.
+    override fun getBackBufferDurationUs(playerId: PlayerId): Long =
+        computeBackBufferDurationMs(depthMs) * 1_000L
+
+    override fun retainBackBufferFromKeyframe(playerId: PlayerId): Boolean =
+        computeBackBufferDurationMs(depthMs) > 0
 
     /**
      * Keeps loading past the byte target while the player reports playing but
@@ -234,7 +242,23 @@ class SiloLoadControl(
         private const val TAG = "SiloLoadControl"
         private const val PARALLEL_START_MS = 1_000
         internal const val MIN_TARGET_BUFFER_BYTES = 16 * 1024 * 1024
+        internal const val MAX_BACK_BUFFER_MS = 60_000
     }
+}
+
+/**
+ * How much already-played media to keep in RAM behind the playhead so short
+ * rewinds seek inside Media3's in-memory `SampleQueue` without hitting the
+ * network or triggering a rebuffer wait.
+ *
+ * Bounded as a fraction of the stream's affordable depth so normal 1080p/4K
+ * streams get up to 60 seconds of instant rewind while ultra-high-bitrate
+ * remuxes on constrained boxes never lose forward buffer headroom.
+ */
+internal fun computeBackBufferDurationMs(affordableDepthMs: Int): Int = when {
+    affordableDepthMs < PlaybackBufferPolicy.MIN_DEPTH_MS -> 0
+    affordableDepthMs < 30_000 -> affordableDepthMs / 4
+    else -> (affordableDepthMs / 3).coerceAtMost(SiloLoadControl.MAX_BACK_BUFFER_MS)
 }
 
 /**

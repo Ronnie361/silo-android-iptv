@@ -29,5 +29,6 @@ Run `git grep -n "IPTV-HOOK"` to locate every single line added to upstream file
 | 8 | `androidApp/.../ui/navigation/BottomNavBar.kt` | Add `Tab.LiveTv` enum entry |
 | 9 | `androidApp/.../ui/screens/MainScreen.kt` | Insert `Tab.LiveTv` into visible tabs and render `IptvPhoneRootScreen()` |
 | 10 | `androidApp/.../ui/navigation/AppNavigation.kt` | Register `composable(Route.LiveTv.route)` and tab-bar route sets |
+| 11 | `android-shared/.../common/player/SiloLoadControl.kt` | Enable adaptive in-RAM back-buffer (up to 60s, keyframe-aligned) for seamless instant VOD rewind |
 
 No existing Silo VOD playback, `SiloDatabase` schemas, `gradle.lockfile`, or `strings_catalog.xml` files are modified.

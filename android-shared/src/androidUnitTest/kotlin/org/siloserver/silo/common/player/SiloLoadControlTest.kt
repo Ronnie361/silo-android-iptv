@@ -132,4 +132,17 @@ class SiloLoadControlTest {
         assertFalse(guard.isStalled(nowMs = 999L, isPlaying = true, playbackPositionUs = 0L))
         assertTrue(guard.isStalled(nowMs = 1_000L, isPlaying = true, playbackPositionUs = 0L))
     }
+
+    @Test
+    fun `back buffer scales safely with affordable depth for seamless rewind`() {
+        // Ultra-high-bitrate remux on constrained box (< 20s depth): keep 100% for forward buffer.
+        assertEquals(0, computeBackBufferDurationMs(8_753))
+        assertEquals(0, computeBackBufferDurationMs(19_999))
+        // Mid-depth stream (20..29s): quarter of depth for instant short rewinds.
+        assertEquals(5_000, computeBackBufferDurationMs(20_000))
+        // Standard movie/TV stream: third of depth capped at 60s (leaving >= 120s forward).
+        assertEquals(10_000, computeBackBufferDurationMs(30_000))
+        assertEquals(30_000, computeBackBufferDurationMs(90_000))
+        assertEquals(60_000, computeBackBufferDurationMs(180_000))
+    }
 }
