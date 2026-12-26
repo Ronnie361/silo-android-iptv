@@ -41,10 +41,17 @@ jobs:
 
       - name: Run IPTV unit tests
         run: |
-          ./gradlew \
-            :shared:testDebugUnitTest --tests "org.siloserver.silo.iptv.*" \
-            :android-shared:testDebugUnitTest --tests "org.siloserver.silo.iptv.*" \
-            --max-workers=2
+          for attempt in 1 2; do
+            if ./gradlew \
+              :shared:testDebugUnitTest --tests "org.siloserver.silo.iptv.*" \
+              :android-shared:testDebugUnitTest --tests "org.siloserver.silo.iptv.*" \
+              --max-workers=2; then
+              exit 0
+            fi
+            echo "Attempt ${attempt} failed (possible Maven Central 429), retrying in 15s..."
+            sleep 15
+          done
+          exit 1
 
       - name: Assemble Android TV & Phone debug APKs
         run: |
