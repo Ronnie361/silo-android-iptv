@@ -350,6 +350,7 @@ class SiloMpvPlayer(
                 val h = withMpv { it.getPropertyInt("video-params/dh") } ?: 0
                 if (w > 0 && h > 0) {
                     updateVideoSize(w, h)
+                    notifyListeners { it.onRenderedFirstFrame() }
                 }
             }
             MPVLib.MpvEvent.MPV_EVENT_PLAYBACK_RESTART -> {
