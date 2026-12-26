@@ -1,6 +1,8 @@
 package org.siloserver.silo.mpv
 
+import android.net.Uri
 import androidx.media3.common.C
+import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
 import org.junit.Assert.assertEquals
@@ -84,5 +86,25 @@ class SiloMpvPlayerTest {
         assertEquals(MpvHwDecMode.AUTO_DIRECT, MpvHwDecMode.fromName("AUTO_DIRECT"))
         assertEquals(MpvDeinterlaceMode.AUTO, MpvDeinterlaceMode.fromName(null))
         assertEquals(MpvDeinterlaceMode.ON, MpvDeinterlaceMode.fromName("on"))
+    }
+
+    @Test
+    fun `buildMedia3TracksWithIdMap preserves sidecar SubtitleConfiguration IDs and maps back to MPV sid`() {
+        val sidecar = MediaItem.SubtitleConfiguration.Builder(Uri.EMPTY)
+            .setId("silo-sub:ext:99")
+            .setLabel("English (SDH)")
+            .setLanguage("en")
+            .setMimeType(MimeTypes.TEXT_VTT)
+            .build()
+        val parsed = listOf(
+            MpvTrackInfo(id = 1, type = "sub", title = "Embedded", lang = "eng", codec = "srt", selected = false, external = false),
+            MpvTrackInfo(id = 2, type = "sub", title = "ext", lang = "en", codec = "webvtt", selected = true, external = true),
+        )
+        val (tracks, idMap) = SiloMpvPlayer.buildMedia3TracksWithIdMap(parsed, listOf(sidecar))
+        assertEquals("mpv:s:1", tracks.groups[0].getTrackFormat(0).id)
+        assertEquals("silo-sub:ext:99", tracks.groups[1].getTrackFormat(0).id)
+        assertEquals("English (SDH)", tracks.groups[1].getTrackFormat(0).label)
+        assertEquals("2", idMap["silo-sub:ext:99"])
+        assertEquals("1", idMap["mpv:s:1"])
     }
 }

@@ -633,6 +633,14 @@ class SiloPlayerFactory(
             context = context,
             settingsProvider = settingsProvider,
             httpHeadersResolver = ::resolveHttpHeadersForMpv,
+            onAuthRefreshNeeded = {
+                runCatching {
+                    runBlocking {
+                        val snap = mediaAuthSession.snapshot()
+                        mediaAuthSession.refreshIfStale(snap)
+                    }
+                }.getOrDefault(false)
+            },
             isLiveOptimized = false,
             handleAudioFocus = true,
             seekBackIncrementMs = 10_000L,

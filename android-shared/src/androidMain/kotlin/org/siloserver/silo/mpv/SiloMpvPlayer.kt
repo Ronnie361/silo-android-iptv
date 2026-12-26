@@ -34,7 +34,9 @@ import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.Size
 import androidx.media3.common.util.UnstableApi
 import dev.jdtech.mpv.MPVLib
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToLong
@@ -88,6 +90,7 @@ class SiloMpvPlayer(
     private val context: Context,
     private val settingsProvider: () -> MpvSettings,
     private val httpHeadersResolver: (Uri) -> Map<String, String> = { emptyMap() },
+    private val onAuthRefreshNeeded: (() -> Boolean)? = null,
     private val isLiveOptimized: Boolean = false,
     private val handleAudioFocus: Boolean = true,
     private val seekBackIncrementMs: Long = 10_000L,
@@ -98,6 +101,8 @@ class SiloMpvPlayer(
     private val mainLooper = Looper.getMainLooper()
     private val mainHandler = Handler(mainLooper)
     private val listeners = CopyOnWriteArraySet<Player.Listener>()
+    private val formatIdToMpvTrackId = ConcurrentHashMap<String, String>()
+    private val authRefreshExecutor = Executors.newSingleThreadExecutor()
     private val released = AtomicBoolean(false)
     private val mpvRef = AtomicReference<MPVLib?>(null)
 
@@ -113,6 +118,7 @@ class SiloMpvPlayer(
     private var isPrepared: Boolean = false
     private var sidecarsMountedForItem: Boolean = false
     private var activeLoadGeneration: Long = 0L
+    private var authRecoveryAttemptsForItem: Int = 0
 
     @Volatile private var playbackStateValue: Int = Player.STATE_IDLE
     @Volatile private var playWhenReadyValue: Boolean = false
@@ -394,6 +400,21 @@ class SiloMpvPlayer(
                     }
                 }
                 MPVLib.MpvEndFileReason.MPV_END_FILE_REASON_ERROR -> {
+                    val resumeMs = positionMsValue
+                    if (!isLiveOptimized && resumeMs > 0L && authRecoveryAttemptsForItem < 1) {
+                        authRecoveryAttemptsForItem++
+                        val expectedGen = activeLoadGeneration
+                        Log.i(TAG, "MPV mid-stream error (code $error) at ${resumeMs}ms — attempting auth refresh & silent reload")
+                        authRefreshExecutor.execute {
+                            runCatching { onAuthRefreshNeeded?.invoke() }
+                            postMain {
+                                if (expectedGen == activeLoadGeneration && mediaItems.isNotEmpty()) {
+                                    loadCurrentMediaItem(resumeMs, isRecoveryReload = true)
+                                }
+                            }
+                        }
+                        return@postMain
+                    }
                     isLoadingValue = false
                     val ex = PlaybackException(
                         "MPV playback error (code $error)",
@@ -539,7 +560,10 @@ class SiloMpvPlayer(
 
     private fun refreshTracksFromMpv() {
         val parsed = withMpv { readTracksFromMpv(it) } ?: return
-        val built = buildMedia3TracksFromMpv(parsed)
+        val sidecars = mediaItems.getOrNull(currentItemIndex)?.localConfiguration?.subtitleConfigurations.orEmpty()
+        val (built, idMap) = buildMedia3TracksWithIdMap(parsed, sidecars)
+        formatIdToMpvTrackId.clear()
+        formatIdToMpvTrackId.putAll(idMap)
         currentTracksValue = built
         notifyListeners { it.onTracksChanged(built) }
     }
@@ -589,12 +613,18 @@ class SiloMpvPlayer(
         }
     }
 
-    private fun loadCurrentMediaItem(startPositionMs: Long) {
+    private fun loadCurrentMediaItem(
+        startPositionMs: Long,
+        isRecoveryReload: Boolean = false,
+    ) {
         val item = mediaItems.getOrNull(currentItemIndex) ?: return
         val uri = item.localConfiguration?.uri ?: return
         val url = uri.toString()
 
         activeLoadGeneration++
+        if (!isRecoveryReload) {
+            authRecoveryAttemptsForItem = 0
+        }
         sidecarsMountedForItem = false
         pausedForCacheValue = false
         playerErrorValue = null
@@ -602,6 +632,7 @@ class SiloMpvPlayer(
         bufferedPositionMsValue = positionMsValue
         durationMsValue = item.mediaMetadata.durationMs?.takeIf { it > 0L } ?: C.TIME_UNSET
         currentTracksValue = Tracks.EMPTY
+        formatIdToMpvTrackId.clear()
         isLoadingValue = true
         updatePlaybackState(Player.STATE_BUFFERING)
 
@@ -615,6 +646,13 @@ class SiloMpvPlayer(
             m.setPropertyString("user-agent", userAgent ?: "Silo-Android-MPV/1.0")
             m.setPropertyString("referrer", referer ?: "")
             m.setPropertyString("http-header-fields", headerFields)
+            if (surfaceAttachedToMpv) {
+                m.setPropertyString("vo", "gpu")
+                m.setPropertyString("vid", "auto")
+            } else {
+                m.setPropertyString("vo", "null")
+                m.setPropertyString("vid", "no")
+            }
             if (startPositionMs > 0L && !isLiveOptimized) {
                 m.setPropertyString("start", "+${startPositionMs / 1000.0}")
             } else {
@@ -627,10 +665,12 @@ class SiloMpvPlayer(
         }
 
         if (playWhenReadyValue) requestAudioFocusIfNeeded()
-        notifyListeners {
-            it.onMediaItemTransition(item, Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED)
-            it.onMediaMetadataChanged(item.mediaMetadata)
-            it.onTimelineChanged(currentTimeline, Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED)
+        if (!isRecoveryReload) {
+            notifyListeners {
+                it.onMediaItemTransition(item, Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED)
+                it.onMediaMetadataChanged(item.mediaMetadata)
+                it.onTimelineChanged(currentTimeline, Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED)
+            }
         }
     }
 
@@ -641,6 +681,10 @@ class SiloMpvPlayer(
         attachedSurface = surface
         runCatching {
             instance.attachSurface(surface)
+            val sz = surfaceSizeValue
+            if (sz.width > 0 && sz.height > 0) {
+                instance.setPropertyString("android-surface-size", "${sz.width}x${sz.height}")
+            }
             instance.setPropertyString("force-window", "yes")
             instance.setPropertyString("vo", "gpu")
             instance.setPropertyString("vid", "auto")
@@ -971,6 +1015,8 @@ class SiloMpvPlayer(
         }
         surfaceAttachedToMpv = false
         attachedSurface = null
+        authRefreshExecutor.shutdownNow()
+        formatIdToMpvTrackId.clear()
         mainHandler.removeCallbacksAndMessages(null)
         listeners.clear()
     }
@@ -990,8 +1036,9 @@ class SiloMpvPlayer(
             if (textOverride != null) {
                 val trackIdx = textOverride.trackIndices.firstOrNull() ?: 0
                 val fmtId = textOverride.mediaTrackGroup.getFormat(trackIdx).id
-                extractMpvTrackId(fmtId)?.let { mpvId ->
-                    withMpv { it.setPropertyString("sid", mpvId) }
+                val mpvId = fmtId?.let { formatIdToMpvTrackId[it] } ?: extractMpvTrackId(fmtId)
+                mpvId?.let { id ->
+                    withMpv { it.setPropertyString("sid", id) }
                 }
             }
         }
@@ -1004,8 +1051,9 @@ class SiloMpvPlayer(
             if (audioOverride != null) {
                 val trackIdx = audioOverride.trackIndices.firstOrNull() ?: 0
                 val fmtId = audioOverride.mediaTrackGroup.getFormat(trackIdx).id
-                extractMpvTrackId(fmtId)?.let { mpvId ->
-                    withMpv { it.setPropertyString("aid", mpvId) }
+                val mpvId = fmtId?.let { formatIdToMpvTrackId[it] } ?: extractMpvTrackId(fmtId)
+                mpvId?.let { id ->
+                    withMpv { it.setPropertyString("aid", id) }
                 }
             }
         }
@@ -1242,9 +1290,19 @@ class SiloMpvPlayer(
             return Triple(userAgent, referer, others.joinToString(","))
         }
 
-        internal fun buildMedia3TracksFromMpv(tracks: List<MpvTrackInfo>): Tracks {
-            if (tracks.isEmpty()) return Tracks.EMPTY
+        internal fun buildMedia3TracksFromMpv(
+            tracks: List<MpvTrackInfo>,
+            sidecars: List<MediaItem.SubtitleConfiguration> = emptyList(),
+        ): Tracks = buildMedia3TracksWithIdMap(tracks, sidecars).first
+
+        internal fun buildMedia3TracksWithIdMap(
+            tracks: List<MpvTrackInfo>,
+            sidecars: List<MediaItem.SubtitleConfiguration> = emptyList(),
+        ): Pair<Tracks, Map<String, String>> {
+            if (tracks.isEmpty()) return Tracks.EMPTY to emptyMap()
             val groups = mutableListOf<Tracks.Group>()
+            val idMap = linkedMapOf<String, String>()
+            var externalSubIdx = 0
             for (t in tracks) {
                 val (prefix, mimeType) = when (t.type) {
                     "video" -> "v" to mpvCodecToVideoMime(t.codec)
@@ -1252,12 +1310,20 @@ class SiloMpvPlayer(
                     "sub" -> "s" to mpvCodecToTextMime(t.codec)
                     else -> continue
                 }
+                val matchedSidecar = if (t.type == "sub" && t.external) {
+                    sidecars.getOrNull(externalSubIdx++)
+                } else {
+                    null
+                }
+                val formatId = matchedSidecar?.id?.takeIf { it.isNotBlank() } ?: "mpv:$prefix:${t.id}"
+                idMap[formatId] = t.id.toString()
+
                 val fmt = Format.Builder()
-                    .setId("mpv:$prefix:${t.id}")
-                    .setSampleMimeType(mimeType)
+                    .setId(formatId)
+                    .setSampleMimeType(matchedSidecar?.mimeType ?: mimeType)
                     .setCodecs(t.codec)
-                    .setLabel(t.title ?: t.lang)
-                    .setLanguage(t.lang)
+                    .setLabel(matchedSidecar?.label ?: t.title ?: t.lang)
+                    .setLanguage(matchedSidecar?.language ?: t.lang)
                     .apply {
                         if (t.type == "audio") {
                             if (t.audioChannels > 0) setChannelCount(t.audioChannels)
@@ -1279,7 +1345,7 @@ class SiloMpvPlayer(
                     ),
                 )
             }
-            return Tracks(groups)
+            return Tracks(groups) to idMap
         }
 
         internal fun extractMpvTrackId(formatId: String?): String? {
