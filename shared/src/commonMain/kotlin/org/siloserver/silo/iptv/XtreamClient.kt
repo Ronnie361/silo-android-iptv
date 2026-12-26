@@ -3,9 +3,11 @@ package org.siloserver.silo.iptv
 import io.ktor.client.HttpClient
 import io.ktor.client.request.get
 import io.ktor.client.request.header
-import io.ktor.client.statement.bodyAsText
+import io.ktor.client.statement.readRawBytes
 import io.ktor.http.HttpHeaders
 import kotlinx.coroutines.delay
+import java.io.ByteArrayInputStream
+import java.util.zip.GZIPInputStream
 
 /** Metrics emitted for every IPTV HTTP request (never contains credentials). */
 data class IptvRequestMetric(
@@ -92,19 +94,22 @@ class XtreamClient(
         for (attempt in 0..backoffMs.size) {
             val started = System.currentTimeMillis()
             try {
+                // Do NOT set Accept-Encoding manually: OkHttp's BridgeInterceptor
+                // automatically adds Accept-Encoding: gzip and transparently
+                // decompresses the response ONLY when the caller omits the header.
                 val response = httpClient.get(url) {
                     header(HttpHeaders.UserAgent, userAgentProvider())
-                    header(HttpHeaders.AcceptEncoding, "gzip")
                 }
                 val code = response.status.value
-                val body = response.bodyAsText()
+                val rawBytes = response.readRawBytes()
+                val body = decodeUtf8MaybeGunzip(rawBytes)
                 val elapsed = (System.currentTimeMillis() - started).coerceAtLeast(0L)
                 onMetric(
                     IptvRequestMetric(
                         accountId = accountId,
                         endpointName = endpoint.logName,
                         statusCode = code,
-                        bytes = body.length.toLong(),
+                        bytes = rawBytes.size.toLong(),
                         durationMs = elapsed,
                         errorMessage = if (code in 200..299) null else "HTTP $code",
                     ),
@@ -151,5 +156,19 @@ class XtreamClient(
             }
         }
         return XtreamResult.Error(lastError, lastCode)
+    }
+
+    companion object {
+        internal fun decodeUtf8MaybeGunzip(bytes: ByteArray): String {
+            val isGzip = bytes.size >= 2 &&
+                bytes[0] == 0x1F.toByte() &&
+                bytes[1] == 0x8B.toByte()
+            val plain = if (isGzip) {
+                GZIPInputStream(ByteArrayInputStream(bytes)).use { it.readBytes() }
+            } else {
+                bytes
+            }
+            return plain.toString(Charsets.UTF_8).removePrefix("\uFEFF")
+        }
     }
 }

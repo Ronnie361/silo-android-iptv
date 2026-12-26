@@ -110,4 +110,14 @@ class XtreamModelsAndM3uTest {
         assertEquals(utc, plusTwo)
         assertEquals(utc, minusFive)
     }
+
+    @Test
+    fun xtreamClientDecodesRawGzipPayloadsSafely() {
+        val plain = """{"user_info":{"auth":1,"status":"Active"}}"""
+        val bos = java.io.ByteArrayOutputStream()
+        java.util.zip.GZIPOutputStream(bos).use { it.write(plain.toByteArray(Charsets.UTF_8)) }
+        val decoded = XtreamClient.decodeUtf8MaybeGunzip(bos.toByteArray())
+        assertEquals(plain, decoded)
+        assertEquals(plain, XtreamClient.decodeUtf8MaybeGunzip(("\uFEFF" + plain).toByteArray(Charsets.UTF_8)))
+    }
 }

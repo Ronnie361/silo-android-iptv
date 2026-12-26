@@ -48,13 +48,16 @@ import org.siloserver.silo.iptv.db.IptvRequestLogEntity
 import org.siloserver.silo.iptv.epg.XmltvStreamParser
 import org.siloserver.silo.iptv.store.IptvSettings
 import org.siloserver.silo.iptv.store.IptvSettingsStore
+import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.PushbackInputStream
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.zip.GZIPInputStream
 
 data class ResolvedStreamRequest(
     val url: String,
@@ -450,10 +453,10 @@ class IptvRepository(
 
     private suspend fun syncM3uChannels(account: IptvAccountEntity): IptvAccountEntity {
         val started = clockMs()
+        // Omit manual Accept-Encoding so OkHttp auto-requests & decompresses gzip.
         val request = Request.Builder()
             .url(account.serverUrl)
             .header("User-Agent", cachedUserAgent)
-            .header("Accept-Encoding", "gzip")
             .build()
 
         val tempFile = File.createTempFile("iptv_m3u_", ".m3u", context.cacheDir)
@@ -474,8 +477,16 @@ class IptvRepository(
                 logRequest(IptvRequestMetric(account.id, "m3u_playlist", code, bytes, clockMs() - started))
             }
 
-            val parsed = FileInputStream(tempFile).bufferedReader(Charsets.UTF_8).use { reader ->
-                M3uParser.parse(reader)
+            val parsed = FileInputStream(tempFile).use { fis ->
+                val pb = PushbackInputStream(BufferedInputStream(fis, 32 * 1024), 2)
+                val magic = ByteArray(2)
+                val read = pb.read(magic)
+                if (read > 0) pb.unread(magic, 0, read)
+                val isGzip = read == 2 && magic[0] == 0x1F.toByte() && magic[1] == 0x8B.toByte()
+                val stream = if (isGzip) GZIPInputStream(pb, 32 * 1024) else pb
+                stream.bufferedReader(Charsets.UTF_8).use { reader ->
+                    M3uParser.parse(reader)
+                }
             }
 
             val groupMap = LinkedHashMap<String, String>()
@@ -550,10 +561,11 @@ class IptvRepository(
         if (allowedIds.isEmpty()) return
 
         val started = clockMs()
+        // Omit manual Accept-Encoding so OkHttp auto-requests & decompresses gzip
+        // (and XmltvStreamParser still auto-gunzips raw .xml.gz files).
         val reqBuilder = Request.Builder()
             .url(xmltvUrl)
             .header("User-Agent", cachedUserAgent)
-            .header("Accept-Encoding", "gzip")
         if (!force) {
             account.epgEtag?.let { reqBuilder.header("If-None-Match", it) }
             account.epgLastModified?.let { reqBuilder.header("If-Modified-Since", it) }
