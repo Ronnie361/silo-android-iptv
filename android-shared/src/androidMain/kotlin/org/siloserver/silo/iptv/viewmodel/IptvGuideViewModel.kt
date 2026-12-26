@@ -2,6 +2,7 @@ package org.siloserver.silo.iptv.viewmodel
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -9,6 +10,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -72,7 +74,7 @@ data class IptvGuideUiState(
     val filterChip: IptvFilterChip = IptvFilterChip.ALL,
     val dayOffset: Int = 0,
     val windowStartMs: Long = IptvGuideTimeline.floorToHalfHour(System.currentTimeMillis()) - IptvGuideTimeline.HALF_HOUR_MS,
-    val windowEndMs: Long = IptvGuideTimeline.floorToHalfHour(System.currentTimeMillis()) + 7L * 3_600_000L,
+    val windowEndMs: Long = IptvGuideTimeline.floorToHalfHour(System.currentTimeMillis()) + 5L * 3_600_000L,
     val nowMs: Long = System.currentTimeMillis(),
     val hero: IptvGuideHero = IptvGuideHero(),
     val unlockedCategoryIds: Set<String> = emptySet(),
@@ -93,35 +95,67 @@ data class IptvGuideUiState(
 /**
  * Shared Live TV Guide & Settings ViewModel for both Android TV and Phone apps.
  *
- * Browsing, category switching, and focus moves read exclusively from the local
- * Room cache (0 provider HTTP requests).
+ * Performance architecture:
+ * - Heavy lineup indexing (filtering/grouping 10k–20k channels) runs on [Dispatchers.Default]
+ *   ONLY when the underlying Room tables or parental unlock state change.
+ * - High-frequency UI streams ([heroState], [guideMode], [nowMs], [searchQuery], [searchResult],
+ *   [bannerMessage]) are exposed separately so D-pad focus moves, clock ticks, and sidebar slides
+ *   NEVER re-filter the channel lineup or recompose the entire EPG grid.
+ * - EPG programmes are loaded lazily on [Dispatchers.IO] for the visible viewport window (±25 rows).
  */
 class IptvGuideViewModel(
     val repository: IptvRepository,
 ) : ViewModel() {
 
-    private val _localState = MutableStateFlow(LocalGuideControlState())
-    private val _programs = MutableStateFlow<Map<String, List<IptvProgram>>>(emptyMap())
-    private val _searchResult = MutableStateFlow(IptvSearchResult(emptyList(), emptyList()))
-    private val _hero = MutableStateFlow(IptvGuideHero())
+    private val _selectedCategoryId = MutableStateFlow<String?>(null)
+    private val _filterChip = MutableStateFlow(IptvFilterChip.ALL)
+    private val _dayOffset = MutableStateFlow(0)
+    private val _unlockedCategoryIds = MutableStateFlow<Set<String>>(emptySet())
+
+    // Decoupled high-frequency UI flows (do NOT trigger channel lineup re-filtering)
+    private val _guideMode = MutableStateFlow(IptvGuideMode.SIDEBAR)
+    val guideMode: StateFlow<IptvGuideMode> = _guideMode.asStateFlow()
+
     private val _nowMs = MutableStateFlow(System.currentTimeMillis())
+    val nowMs: StateFlow<Long> = _nowMs.asStateFlow()
+
+    private val _rawHero = MutableStateFlow(IptvGuideHero())
     private val _bannerMessage = MutableStateFlow<String?>(null)
+    val bannerMessage: StateFlow<String?> = _bannerMessage.asStateFlow()
+
+    private val _searchQuery = MutableStateFlow("")
+    val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
+
+    private val _searchResult = MutableStateFlow(IptvSearchResult(emptyList(), emptyList()))
+    val searchResult: StateFlow<IptvSearchResult> = _searchResult.asStateFlow()
+
+    private val _programs = MutableStateFlow<Map<String, List<IptvProgram>>>(emptyMap())
+    val programsByChannelKey: StateFlow<Map<String, List<IptvProgram>>> = _programs.asStateFlow()
 
     private var heroDebounceJob: Job? = null
     private var shortEpgDebounceJob: Job? = null
     private var programsLoadJob: Job? = null
     private var searchJob: Job? = null
 
-    private data class LocalGuideControlState(
-        val selectedCategoryId: String = IptvGuideUiState.SPECIAL_ALL_ID,
-        val mode: IptvGuideMode = IptvGuideMode.SIDEBAR,
-        val filterChip: IptvFilterChip = IptvFilterChip.ALL,
-        val dayOffset: Int = 0,
-        val unlockedCategoryIds: Set<String> = emptySet(),
-        val searchQuery: String = "",
+    private data class IndexedLineup(
+        val accounts: List<IptvAccount> = emptyList(),
+        val categories: List<IptvCategory> = emptyList(),
+        val customGroups: List<IptvCustomGroup> = emptyList(),
+        val prefs: Map<String, IptvChannelPrefs> = emptyMap(),
+        val reminders: List<IptvReminder> = emptyList(),
+        val settings: IptvSettings = IptvSettings(),
+        val syncStatus: IptvSyncStatus = IptvSyncStatus(),
+        val requests24h: Int = 0,
+        val sidebarCategories: List<IptvSidebarCategory> = emptyList(),
+        val allowedChannels: List<IptvChannel> = emptyList(),
+        val favoriteChannels: List<IptvChannel> = emptyList(),
+        val channelsByCategoryKey: Map<String, List<IptvChannel>> = emptyMap(),
+        val channelsByCustomGroup: Map<String, List<IptvChannel>> = emptyMap(),
+        val lockedCatKeys: Set<String> = emptySet(),
+        val defaultCategoryId: String = IptvGuideUiState.SPECIAL_ALL_ID,
     )
 
-    private data class RepoSnapshot(
+    private data class RepoRaw(
         val accounts: List<IptvAccount>,
         val categories: List<IptvCategory>,
         val channels: List<IptvChannel>,
@@ -133,26 +167,22 @@ class IptvGuideViewModel(
         val requests24h: Int,
     )
 
-    private val repoSnapshot = combine(
+    private val repoRaw = combine(
         combine(
             repository.accounts,
             repository.categories,
             repository.channels,
             repository.channelPrefs,
             repository.customGroups,
-        ) { accs, cats, chs, prefs, custom ->
-            Tuple5(accs, cats, chs, prefs, custom)
-        },
+        ) { accs, cats, chs, prefs, custom -> Tuple5(accs, cats, chs, prefs, custom) },
         combine(
             repository.reminders,
             repository.settingsStore.settings,
             repository.syncStatus,
             repository.observeRequestsLast24h(),
-        ) { rems, settings, sync, reqs ->
-            Tuple4(rems, settings, sync, reqs)
-        },
+        ) { rems, settings, sync, reqs -> Tuple4(rems, settings, sync, reqs) },
     ) { first, second ->
-        RepoSnapshot(
+        RepoRaw(
             accounts = first.a,
             categories = first.b,
             channels = first.c,
@@ -165,171 +195,211 @@ class IptvGuideViewModel(
         )
     }
 
-    val uiState: StateFlow<IptvGuideUiState> = combine(
-        repoSnapshot,
-        _localState,
-        _programs,
-        _hero,
-        combine(_nowMs, _searchResult, _bannerMessage) { n, s, b -> Triple(n, s, b) },
-    ) { snap, local, progs, hero, extra ->
-        val now = extra.first
-        val (winStart, winEnd) = IptvGuideTimeline.windowForDay(now, local.dayOffset)
+    /** Heavy indexing runs OFF the main thread and only when DB / settings / unlocks change. */
+    private val indexedLineup: StateFlow<IndexedLineup> = combine(
+        repoRaw,
+        _unlockedCategoryIds,
+    ) { snap, unlocked ->
+        val lockedCatKeys = HashSet<String>()
+        val hiddenCatKeys = HashSet<String>()
+        for (cat in snap.categories) {
+            val key = "${cat.accountId}|${cat.categoryId}"
+            if (cat.isHidden) hiddenCatKeys.add(key)
+            if ((cat.isLocked || (cat.isAdult && snap.settings.lockAdultGroups)) && key !in unlocked) {
+                lockedCatKeys.add(key)
+            }
+        }
 
-        val lockedCatKeys = snap.categories
-            .filter { (it.isLocked || (it.isAdult && snap.settings.lockAdultGroups)) && "${it.accountId}|${it.categoryId}" !in local.unlockedCategoryIds }
-            .mapTo(HashSet()) { "${it.accountId}|${it.categoryId}" }
-        val hiddenCatKeys = snap.categories
-            .filter { it.isHidden }
-            .mapTo(HashSet()) { "${it.accountId}|${it.categoryId}" }
+        val allowedChannels = ArrayList<IptvChannel>(snap.channels.size)
+        val favoriteChannels = ArrayList<IptvChannel>()
+        val byCatKey = HashMap<String, ArrayList<IptvChannel>>()
+        val byCustomGroup = HashMap<String, ArrayList<IptvChannel>>()
 
-        fun isChannelAllowed(ch: IptvChannel): Boolean {
-            val pref = snap.prefs["${ch.accountId}|${ch.channelKey}"]
-            if (pref?.isHidden == true) return false
+        for (ch in snap.channels) {
+            val prefKey = "${ch.accountId}|${ch.channelKey}"
+            val pref = snap.prefs[prefKey]
+            if (pref?.isHidden == true) continue
             val catKey = "${ch.accountId}|${ch.categoryId}"
-            if (catKey in hiddenCatKeys) return false
-            if (snap.settings.hideLockedChannelsInGuide && (catKey in lockedCatKeys || (ch.isAdult && snap.settings.lockAdultGroups && catKey !in local.unlockedCategoryIds))) {
-                return false
-            }
-            return true
-        }
+            if (catKey in hiddenCatKeys) continue
 
-        val allowedChannels = snap.channels.filter(::isChannelAllowed)
-        val favoriteChannels = allowedChannels.filter { snap.prefs["${it.accountId}|${it.channelKey}"]?.isFavorite == true }
+            // Always track category membership for non-hidden channels so counts stay accurate
+            byCatKey.getOrPut(catKey) { ArrayList() }.add(ch)
 
-        val sidebarCategories = buildList {
-            add(
-                IptvSidebarCategory(
-                    id = IptvGuideUiState.SPECIAL_FAVORITES_ID,
-                    accountId = null,
-                    name = "Favourites",
-                    count = favoriteChannels.size,
-                    isSpecialFavorites = true,
-                ),
-            )
-            add(
-                IptvSidebarCategory(
-                    id = IptvGuideUiState.SPECIAL_ALL_ID,
-                    accountId = null,
-                    name = "All Channels",
-                    count = allowedChannels.size,
-                    isSpecialAll = true,
-                ),
-            )
-            for (cg in snap.customGroups) {
-                val count = allowedChannels.count { snap.prefs["${it.accountId}|${it.channelKey}"]?.customGroupId == cg.id }
-                add(
-                    IptvSidebarCategory(
-                        id = "custom:${cg.id}",
-                        accountId = null,
-                        name = cg.name,
-                        count = count,
-                        isCustomGroup = true,
-                    ),
-                )
-            }
-            val countByCatKey = snap.channels.groupingBy { "${it.accountId}|${it.categoryId}" }.eachCount()
-            for (cat in snap.categories) {
-                if (cat.isHidden) continue
-                val key = "${cat.accountId}|${cat.categoryId}"
-                val count = countByCatKey[key] ?: 0
-                if (count == 0) continue
-                val isLocked = (cat.isLocked || (cat.isAdult && snap.settings.lockAdultGroups)) && key !in local.unlockedCategoryIds
-                add(
-                    IptvSidebarCategory(
-                        id = key,
-                        accountId = cat.accountId,
-                        name = cat.name,
-                        count = count,
-                        isLocked = isLocked,
-                    ),
-                )
+            val locked = catKey in lockedCatKeys || (ch.isAdult && snap.settings.lockAdultGroups && catKey !in unlocked)
+            if (snap.settings.hideLockedChannelsInGuide && locked) continue
+
+            allowedChannels.add(ch)
+            if (pref?.isFavorite == true) favoriteChannels.add(ch)
+            pref?.customGroupId?.let { cgId ->
+                byCustomGroup.getOrPut(cgId) { ArrayList() }.add(ch)
             }
         }
 
-        val effectiveCatId = if (sidebarCategories.any { it.id == local.selectedCategoryId }) {
-            local.selectedCategoryId
+        val sidebarCategories = ArrayList<IptvSidebarCategory>(snap.categories.size + snap.customGroups.size + 2)
+        sidebarCategories.add(
+            IptvSidebarCategory(
+                id = IptvGuideUiState.SPECIAL_FAVORITES_ID,
+                accountId = null,
+                name = "Favourites",
+                count = favoriteChannels.size,
+                isSpecialFavorites = true,
+            ),
+        )
+        sidebarCategories.add(
+            IptvSidebarCategory(
+                id = IptvGuideUiState.SPECIAL_ALL_ID,
+                accountId = null,
+                name = "All Channels",
+                count = allowedChannels.size,
+                isSpecialAll = true,
+            ),
+        )
+        for (cg in snap.customGroups) {
+            sidebarCategories.add(
+                IptvSidebarCategory(
+                    id = "custom:${cg.id}",
+                    accountId = null,
+                    name = cg.name,
+                    count = byCustomGroup[cg.id]?.size ?: 0,
+                    isCustomGroup = true,
+                ),
+            )
+        }
+        var firstNormalCatId: String? = null
+        for (cat in snap.categories) {
+            if (cat.isHidden) continue
+            val key = "${cat.accountId}|${cat.categoryId}"
+            val count = byCatKey[key]?.size ?: 0
+            if (count == 0) continue
+            val isLocked = key in lockedCatKeys
+            if (firstNormalCatId == null && !isLocked) firstNormalCatId = key
+            sidebarCategories.add(
+                IptvSidebarCategory(
+                    id = key,
+                    accountId = cat.accountId,
+                    name = cat.name,
+                    count = count,
+                    isLocked = isLocked,
+                ),
+            )
+        }
+
+        // Default to Favourites (if non-empty) or first unlocked category instead of dumping 20k All Channels on open.
+        val defaultCatId = when {
+            favoriteChannels.isNotEmpty() -> IptvGuideUiState.SPECIAL_FAVORITES_ID
+            firstNormalCatId != null -> firstNormalCatId
+            else -> IptvGuideUiState.SPECIAL_ALL_ID
+        }
+
+        IndexedLineup(
+            accounts = snap.accounts,
+            categories = snap.categories,
+            customGroups = snap.customGroups,
+            prefs = snap.prefs,
+            reminders = snap.reminders,
+            settings = snap.settings,
+            syncStatus = snap.syncStatus,
+            requests24h = snap.requests24h,
+            sidebarCategories = sidebarCategories,
+            allowedChannels = allowedChannels,
+            favoriteChannels = favoriteChannels,
+            channelsByCategoryKey = byCatKey,
+            channelsByCustomGroup = byCustomGroup,
+            lockedCatKeys = lockedCatKeys,
+            defaultCategoryId = defaultCatId,
+        )
+    }.flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), IndexedLineup())
+
+    /** Structural guide state (only emits when accounts/categories/selection/day/filter change). */
+    val uiState: StateFlow<IptvGuideUiState> = combine(
+        indexedLineup,
+        _selectedCategoryId,
+        _filterChip,
+        _dayOffset,
+        _unlockedCategoryIds,
+    ) { lineup, selectedId, filterChip, dayOffset, unlocked ->
+        val now = _nowMs.value
+        val (winStart, winEnd) = IptvGuideTimeline.windowForDay(now, dayOffset)
+
+        val effectiveCatId = if (selectedId != null && lineup.sidebarCategories.any { it.id == selectedId }) {
+            selectedId
         } else {
-            IptvGuideUiState.SPECIAL_ALL_ID
+            lineup.defaultCategoryId
         }
 
-        val baseChannels = when {
-            effectiveCatId == IptvGuideUiState.SPECIAL_FAVORITES_ID -> favoriteChannels
-            effectiveCatId == IptvGuideUiState.SPECIAL_ALL_ID -> allowedChannels
-            effectiveCatId.startsWith("custom:") -> {
-                val cgId = effectiveCatId.removePrefix("custom:")
-                allowedChannels.filter { snap.prefs["${it.accountId}|${it.channelKey}"]?.customGroupId == cgId }
-            }
-            else -> {
-                val locked = effectiveCatId in lockedCatKeys
-                if (locked) {
-                    emptyList()
-                } else {
-                    snap.channels.filter { ch ->
-                        "${ch.accountId}|${ch.categoryId}" == effectiveCatId &&
-                            snap.prefs["${ch.accountId}|${ch.channelKey}"]?.isHidden != true
-                    }
-                }
-            }
+        val baseChannels: List<IptvChannel> = when {
+            effectiveCatId == IptvGuideUiState.SPECIAL_FAVORITES_ID -> lineup.favoriteChannels
+            effectiveCatId == IptvGuideUiState.SPECIAL_ALL_ID -> lineup.allowedChannels
+            effectiveCatId.startsWith("custom:") ->
+                lineup.channelsByCustomGroup[effectiveCatId.removePrefix("custom:")].orEmpty()
+            effectiveCatId in lineup.lockedCatKeys -> emptyList()
+            else -> lineup.channelsByCategoryKey[effectiveCatId].orEmpty()
         }
 
-        val filteredChannels = when (local.filterChip) {
+        val filteredChannels = when (filterChip) {
             IptvFilterChip.ALL -> baseChannels
-            IptvFilterChip.FAVORITES -> baseChannels.filter { snap.prefs["${it.accountId}|${it.channelKey}"]?.isFavorite == true }
+            IptvFilterChip.FAVORITES -> baseChannels.filter { lineup.prefs["${it.accountId}|${it.channelKey}"]?.isFavorite == true }
             IptvFilterChip.CATCH_UP -> baseChannels.filter { it.hasArchive }
         }
 
-        val finalChannels = if (snap.settings.hideChannelsWithoutGuide && progs.isNotEmpty()) {
-            filteredChannels.filter { !progs["${it.accountId}|${it.channelKey}"].isNullOrEmpty() }
-        } else {
-            filteredChannels
-        }
-
-        val activeHero = if (hero.channel != null) {
-            val ch = hero.channel
-            val isFav = snap.prefs["${ch.accountId}|${ch.channelKey}"]?.isFavorite == true
-            val hasRem = hero.program?.let { p ->
-                snap.reminders.any { it.accountId == ch.accountId && it.channelKey == ch.channelKey && it.startUtcMs == p.startUtcMs }
-            } ?: false
-            hero.copy(isFavorite = isFav, hasReminder = hasRem)
-        } else {
-            val firstCh = finalChannels.firstOrNull()
-            val firstProg = firstCh?.let { ch ->
-                progs["${ch.accountId}|${ch.channelKey}"]?.firstOrNull { it.isLiveAt(now) }
-                    ?: progs["${ch.accountId}|${ch.channelKey}"]?.firstOrNull()
-            }
-            IptvGuideHero(
-                channel = firstCh,
-                program = firstProg,
-                isFavorite = firstCh?.let { snap.prefs["${it.accountId}|${it.channelKey}"]?.isFavorite == true } ?: false,
-            )
-        }
-
         IptvGuideUiState(
-            accounts = snap.accounts,
-            settings = snap.settings,
-            syncStatus = snap.syncStatus,
-            requestsLast24h = snap.requests24h,
-            sidebarCategories = sidebarCategories,
-            allCategories = snap.categories,
-            customGroups = snap.customGroups,
+            accounts = lineup.accounts,
+            settings = lineup.settings,
+            syncStatus = lineup.syncStatus,
+            requestsLast24h = lineup.requests24h,
+            sidebarCategories = lineup.sidebarCategories,
+            allCategories = lineup.categories,
+            customGroups = lineup.customGroups,
             selectedCategoryId = effectiveCatId,
-            visibleChannels = finalChannels,
-            programsByChannelKey = progs,
-            channelPrefs = snap.prefs,
-            reminders = snap.reminders,
-            mode = local.mode,
-            filterChip = local.filterChip,
-            dayOffset = local.dayOffset,
+            visibleChannels = filteredChannels,
+            programsByChannelKey = _programs.value,
+            channelPrefs = lineup.prefs,
+            reminders = lineup.reminders,
+            mode = _guideMode.value,
+            filterChip = filterChip,
+            dayOffset = dayOffset,
             windowStartMs = winStart,
             windowEndMs = winEnd,
             nowMs = now,
-            hero = activeHero,
-            unlockedCategoryIds = local.unlockedCategoryIds,
-            searchQuery = local.searchQuery,
-            searchResult = extra.second,
-            bannerMessage = extra.third,
+            hero = _rawHero.value,
+            unlockedCategoryIds = unlocked,
+            searchQuery = _searchQuery.value,
+            searchResult = _searchResult.value,
+            bannerMessage = _bannerMessage.value,
         )
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), IptvGuideUiState())
+    }.flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), IptvGuideUiState())
+
+    /**
+     * Focused Hero state observed ONLY by the Hero banner composable so D-pad
+     * focus moves never recompose the sidebar or EPG grid.
+     */
+    val heroState: StateFlow<IptvGuideHero> = combine(
+        _rawHero,
+        uiState,
+        _programs,
+    ) { hero, st, progs ->
+        val ch = hero.channel ?: st.visibleChannels.firstOrNull()
+        val prog = if (hero.channel != null) {
+            hero.program
+        } else {
+            ch?.let { c ->
+                val list = progs["${c.accountId}|${c.channelKey}"]
+                val now = _nowMs.value
+                list?.firstOrNull { it.isLiveAt(now) } ?: list?.firstOrNull()
+            }
+        }
+        val isFav = ch?.let { st.channelPrefs["${it.accountId}|${it.channelKey}"]?.isFavorite == true } ?: false
+        val hasRem = if (ch != null && prog != null) {
+            st.reminders.any { it.accountId == ch.accountId && it.channelKey == ch.channelKey && it.startUtcMs == prog.startUtcMs }
+        } else {
+            false
+        }
+        IptvGuideHero(channel = ch, program = prog, isFavorite = isFav, hasReminder = hasRem)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), IptvGuideHero())
+
+    private var lastLoadedRangeKey: Triple<String, Int, Long>? = null
 
     init {
         // 30-second clock tick for the red now-line and live progress bars
@@ -343,79 +413,102 @@ class IptvGuideViewModel(
         viewModelScope.launch {
             repository.syncIfDue()
         }
-        // Keep visible window programmes loaded whenever visible channels or day change
+        // Load initial top-of-list EPG slice when category or day changes
         viewModelScope.launch {
             uiState.collect { st ->
-                loadProgramsForWindow(st.visibleChannels, st.windowStartMs, st.windowEndMs)
+                if (st.visibleChannels.isNotEmpty()) {
+                    loadProgramsSlice(st.selectedCategoryId, st.visibleChannels, 0, 45, st.windowStartMs, st.windowEndMs)
+                }
             }
         }
     }
 
-    private var lastLoadedKey: Triple<Int, Long, Long>? = null
+    /** Called by TV/Phone LazyColumn scroll observers to load EPG lazily around the viewport. */
+    fun onVisibleRangeChanged(firstVisibleIndex: Int, lastVisibleIndex: Int) {
+        val st = uiState.value
+        if (st.visibleChannels.isEmpty()) return
+        val start = (firstVisibleIndex - 10).coerceAtLeast(0)
+        val end = (lastVisibleIndex + 25).coerceAtMost(st.visibleChannels.size)
+        loadProgramsSlice(st.selectedCategoryId, st.visibleChannels, start, end, st.windowStartMs, st.windowEndMs)
+    }
 
-    private fun loadProgramsForWindow(
+    private fun loadProgramsSlice(
+        catId: String,
         channels: List<IptvChannel>,
+        startIdx: Int,
+        endIdxExclusive: Int,
         windowStartMs: Long,
         windowEndMs: Long,
     ) {
-        if (channels.isEmpty()) return
-        val slice = channels.take(200)
-        val sig = Triple(slice.hashCode(), windowStartMs, windowEndMs)
-        if (sig == lastLoadedKey) return
-        lastLoadedKey = sig
+        val safeStart = startIdx.coerceIn(0, channels.size)
+        val safeEnd = endIdxExclusive.coerceIn(safeStart, channels.size)
+        if (safeStart >= safeEnd) return
 
+        // Quantize to blocks of 20 rows so small scroll steps don't re-query SQLite constantly
+        val block = safeStart / 20
+        val key = Triple(catId, block, windowStartMs)
+        if (key == lastLoadedRangeKey) return
+        lastLoadedRangeKey = key
+
+        val slice = channels.subList(safeStart, safeEnd)
         programsLoadJob?.cancel()
         programsLoadJob = viewModelScope.launch {
             val loaded = repository.getProgramsForChannels(slice, windowStartMs, windowEndMs)
-            _programs.value = loaded
+            if (loaded.isNotEmpty()) {
+                _programs.update { cur ->
+                    // Bound in-memory EPG map to ~300 channels
+                    if (cur.size > 300) loaded else cur + loaded
+                }
+            }
         }
     }
 
     fun selectCategory(categoryId: String) {
-        _localState.update { it.copy(selectedCategoryId = categoryId) }
-        _hero.value = IptvGuideHero()
+        if (_selectedCategoryId.value == categoryId) return
+        _selectedCategoryId.value = categoryId
+        lastLoadedRangeKey = null
+        _rawHero.value = IptvGuideHero()
     }
 
     fun setMode(mode: IptvGuideMode) {
-        _localState.update { it.copy(mode = mode) }
+        if (_guideMode.value != mode) _guideMode.value = mode
     }
 
     fun cycleFilterChip() {
-        _localState.update { cur ->
-            val values = IptvFilterChip.entries
-            val next = values[(values.indexOf(cur.filterChip) + 1) % values.size]
-            cur.copy(filterChip = next)
-        }
+        val values = IptvFilterChip.entries
+        _filterChip.value = values[(values.indexOf(_filterChip.value) + 1) % values.size]
     }
 
     fun setFilterChip(chip: IptvFilterChip) {
-        _localState.update { it.copy(filterChip = chip) }
+        _filterChip.value = chip
     }
 
     fun shiftDay(delta: Int) {
-        _localState.update { cur ->
-            val next = (cur.dayOffset + delta).coerceIn(-2, 3)
-            cur.copy(dayOffset = next)
-        }
+        _dayOffset.value = (_dayOffset.value + delta).coerceIn(-2, 3)
+        lastLoadedRangeKey = null
+        _programs.value = emptyMap()
     }
 
     fun jumpToNow() {
         _nowMs.value = System.currentTimeMillis()
-        _localState.update { it.copy(dayOffset = 0) }
+        if (_dayOffset.value != 0) {
+            _dayOffset.value = 0
+            lastLoadedRangeKey = null
+            _programs.value = emptyMap()
+        }
     }
 
     fun onHeroFocused(channel: IptvChannel, program: IptvProgram?, immediate: Boolean = false) {
         heroDebounceJob?.cancel()
         if (immediate) {
-            _hero.value = IptvGuideHero(channel = channel, program = program)
+            _rawHero.value = IptvGuideHero(channel = channel, program = program)
         } else {
             heroDebounceJob = viewModelScope.launch {
-                delay(140L)
-                _hero.value = IptvGuideHero(channel = channel, program = program)
+                delay(150L)
+                _rawHero.value = IptvGuideHero(channel = channel, program = program)
             }
         }
 
-        // Single-channel debounced short-EPG fallback if XMLTV has no listings for this channel
         if (program == null) {
             shortEpgDebounceJob?.cancel()
             shortEpgDebounceJob = viewModelScope.launch {
@@ -434,22 +527,18 @@ class IptvGuideViewModel(
         viewModelScope.launch {
             val ok = repository.settingsStore.verifyParentalPin(pin)
             if (ok) {
-                _localState.update {
-                    it.copy(
-                        unlockedCategoryIds = it.unlockedCategoryIds + categoryId,
-                        selectedCategoryId = categoryId,
-                    )
-                }
+                _unlockedCategoryIds.update { it + categoryId }
+                _selectedCategoryId.value = categoryId
             }
             onResult(ok)
         }
     }
 
     fun updateSearchQuery(query: String) {
-        _localState.update { it.copy(searchQuery = query) }
+        _searchQuery.value = query
         searchJob?.cancel()
         searchJob = viewModelScope.launch {
-            delay(200L)
+            delay(220L)
             _searchResult.value = repository.searchGuide(query)
         }
     }

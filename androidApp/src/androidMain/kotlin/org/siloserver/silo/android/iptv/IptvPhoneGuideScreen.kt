@@ -22,13 +22,13 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
-import androidx.compose.material.icons.rounded.AccessTime
 import androidx.compose.material.icons.rounded.CalendarViewWeek
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Lock
@@ -45,15 +45,16 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -61,10 +62,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil3.compose.AsyncImage
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import org.siloserver.silo.iptv.IptvChannel
 import org.siloserver.silo.iptv.IptvGuideTimeline
 import org.siloserver.silo.iptv.IptvProgram
+import org.siloserver.silo.iptv.ui.IptvChannelLogoTile
 import org.siloserver.silo.iptv.ui.IptvDesignTokens
 import org.siloserver.silo.iptv.viewmodel.IptvFilterChip
 import org.siloserver.silo.iptv.viewmodel.IptvGuideUiState
@@ -72,17 +75,21 @@ import org.siloserver.silo.iptv.viewmodel.IptvSidebarCategory
 
 /**
  * Touch-optimized Phone / Tablet Live TV Guide sharing `silo-apple`'s visual language.
- * Supports instant toggle between Channel List (Now/Next) and horizontal EPG Timeline Grid.
+ * Downsamples logos via [IptvChannelLogoTile] and loads EPG lazily around the visible viewport.
  */
 @Composable
 fun IptvPhoneGuideScreen(
     state: IptvGuideUiState,
+    programsFlow: StateFlow<Map<String, List<IptvProgram>>>,
+    nowFlow: StateFlow<Long>,
+    bannerFlow: StateFlow<String?>,
     bottomPadding: Dp,
     onSelectCategory: (String) -> Unit,
     onUnlockCategory: (String, String, (Boolean) -> Unit) -> Unit,
     onSetFilter: (IptvFilterChip) -> Unit,
     onShiftDay: (Int) -> Unit,
     onJumpToNow: () -> Unit,
+    onVisibleRangeChanged: (Int, Int) -> Unit,
     onWatchLive: (IptvChannel, IptvProgram?) -> Unit,
     onStartOver: (IptvChannel, IptvProgram) -> Unit,
     onToggleFavorite: (IptvChannel) -> Unit,
@@ -140,7 +147,7 @@ fun IptvPhoneGuideScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.fillMaxWidth(),
         ) {
-            items(state.sidebarCategories, key = { it.id }) { cat ->
+            items(state.sidebarCategories, key = { it.id }, contentType = { "cat_chip" }) { cat ->
                 val selected = cat.id == state.selectedCategoryId
                 Row(
                     modifier = Modifier
@@ -235,20 +242,7 @@ fun IptvPhoneGuideScreen(
 
         Spacer(Modifier.height(10.dp))
 
-        // Sync or transient banner
-        val banner = state.bannerMessage ?: state.syncStatus.statusMessage
-        if (!banner.isNullOrBlank()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(IptvDesignTokens.Surface2)
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-            ) {
-                Text(banner, color = Color.White, fontSize = 12.sp)
-            }
-        }
+        PhoneBannerRow(bannerFlow = bannerFlow, syncMessage = state.syncStatus.statusMessage)
 
         if (state.visibleChannels.isEmpty()) {
             Box(
@@ -264,40 +258,25 @@ fun IptvPhoneGuideScreen(
         } else if (showTimelineGrid) {
             PhoneEpgTimelineView(
                 state = state,
+                programsFlow = programsFlow,
+                nowFlow = nowFlow,
                 bottomPadding = bottomPadding,
+                onVisibleRangeChanged = onVisibleRangeChanged,
                 onWatchLive = onWatchLive,
                 onStartOver = onStartOver,
                 modifier = Modifier.weight(1f),
             )
         } else {
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = bottomPadding + 16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                items(
-                    items = state.visibleChannels,
-                    key = { "${it.accountId}|${it.channelKey}" },
-                ) { ch ->
-                    val progs = state.programsByChannelKey["${ch.accountId}|${ch.channelKey}"].orEmpty()
-                    val liveProg = progs.firstOrNull { it.isLiveAt(state.nowMs) }
-                    val nextProg = progs.firstOrNull { it.startUtcMs >= (liveProg?.endUtcMs ?: state.nowMs) }
-                    val isFav = state.channelPrefs["${ch.accountId}|${ch.channelKey}"]?.isFavorite == true
-
-                    PhoneChannelRowCard(
-                        channel = ch,
-                        liveProgram = liveProg,
-                        nextProgram = nextProg,
-                        nowMs = state.nowMs,
-                        showLogo = state.settings.showChannelLogos,
-                        isFavorite = isFav,
-                        onWatch = { onWatchLive(ch, liveProg) },
-                        onToggleFavorite = { onToggleFavorite(ch) },
-                    )
-                }
-            }
+            PhoneChannelListView(
+                state = state,
+                programsFlow = programsFlow,
+                nowFlow = nowFlow,
+                bottomPadding = bottomPadding,
+                onVisibleRangeChanged = onVisibleRangeChanged,
+                onWatchLive = onWatchLive,
+                onToggleFavorite = onToggleFavorite,
+                modifier = Modifier.weight(1f),
+            )
         }
     }
 
@@ -337,6 +316,80 @@ fun IptvPhoneGuideScreen(
 }
 
 @Composable
+private fun PhoneBannerRow(bannerFlow: StateFlow<String?>, syncMessage: String?) {
+    val msg by bannerFlow.collectAsState()
+    val banner = msg ?: syncMessage
+    if (!banner.isNullOrBlank()) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 4.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(IptvDesignTokens.Surface2)
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+        ) {
+            Text(banner, color = Color.White, fontSize = 12.sp)
+        }
+    }
+}
+
+@Composable
+private fun PhoneChannelListView(
+    state: IptvGuideUiState,
+    programsFlow: StateFlow<Map<String, List<IptvProgram>>>,
+    nowFlow: StateFlow<Long>,
+    bottomPadding: Dp,
+    onVisibleRangeChanged: (Int, Int) -> Unit,
+    onWatchLive: (IptvChannel, IptvProgram?) -> Unit,
+    onToggleFavorite: (IptvChannel) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val programsMap by programsFlow.collectAsState()
+    val now by nowFlow.collectAsState()
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(listState, state.selectedCategoryId) {
+        snapshotFlow {
+            val info = listState.layoutInfo
+            val first = info.visibleItemsInfo.firstOrNull()?.index ?: 0
+            val last = info.visibleItemsInfo.lastOrNull()?.index ?: 20
+            first to last
+        }
+            .distinctUntilChanged()
+            .collect { (first, last) -> onVisibleRangeChanged(first, last) }
+    }
+
+    LazyColumn(
+        state = listState,
+        modifier = modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = bottomPadding + 16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        items(
+            items = state.visibleChannels,
+            key = { "${it.accountId}|${it.channelKey}" },
+            contentType = { "channel_card" },
+        ) { ch ->
+            val progs = programsMap["${ch.accountId}|${ch.channelKey}"].orEmpty()
+            val liveProg = progs.firstOrNull { it.isLiveAt(now) }
+            val nextProg = progs.firstOrNull { it.startUtcMs >= (liveProg?.endUtcMs ?: now) }
+            val isFav = state.channelPrefs["${ch.accountId}|${ch.channelKey}"]?.isFavorite == true
+
+            PhoneChannelRowCard(
+                channel = ch,
+                liveProgram = liveProg,
+                nextProgram = nextProg,
+                nowMs = now,
+                showLogo = state.settings.showChannelLogos,
+                isFavorite = isFav,
+                onWatch = { onWatchLive(ch, liveProg) },
+                onToggleFavorite = { onToggleFavorite(ch) },
+            )
+        }
+    }
+}
+
+@Composable
 private fun PhoneChannelRowCard(
     channel: IptvChannel,
     liveProgram: IptvProgram?,
@@ -357,30 +410,16 @@ private fun PhoneChannelRowCard(
             .padding(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // Channel Logo
-        Box(
-            modifier = Modifier
-                .size(46.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(IptvDesignTokens.channelTint(channel.channelKey)),
-            contentAlignment = Alignment.Center,
-        ) {
-            if (showLogo && !channel.logoUrl.isNullOrBlank()) {
-                AsyncImage(
-                    model = channel.logoUrl,
-                    contentDescription = channel.name,
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.size(38.dp),
-                )
-            } else {
-                Text(
-                    text = channel.name.take(3).uppercase(),
-                    color = Color.White,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
-        }
+        IptvChannelLogoTile(
+            channelKey = channel.channelKey,
+            channelName = channel.name,
+            logoUrl = channel.logoUrl,
+            showLogo = showLogo,
+            tileSize = 46.dp,
+            cornerRadius = 10.dp,
+            decodeSizePx = 96,
+            fallbackFontSize = 12.sp,
+        )
 
         Spacer(Modifier.width(12.dp))
 
@@ -475,11 +514,17 @@ private fun PhoneChannelRowCard(
 @Composable
 private fun PhoneEpgTimelineView(
     state: IptvGuideUiState,
+    programsFlow: StateFlow<Map<String, List<IptvProgram>>>,
+    nowFlow: StateFlow<Long>,
     bottomPadding: Dp,
+    onVisibleRangeChanged: (Int, Int) -> Unit,
     onWatchLive: (IptvChannel, IptvProgram?) -> Unit,
     onStartOver: (IptvChannel, IptvProgram) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val programsMap by programsFlow.collectAsState()
+    val now by nowFlow.collectAsState()
+    val listState = rememberLazyListState()
     val hScroll = rememberScrollState()
     val density = LocalDensity.current
     val dpPerMin = 3.2f
@@ -488,12 +533,23 @@ private fun PhoneEpgTimelineView(
     val slotCount = windowMinutes / 30
     val slotW = (30 * dpPerMin).dp
     val trackW = (windowMinutes * dpPerMin).dp
-    val showNow = state.nowMs in state.windowStartMs..state.windowEndMs
-    val nowX = (((state.nowMs - state.windowStartMs) / 60_000f) * dpPerMin).dp
+    val showNow = now in state.windowStartMs..state.windowEndMs
+    val nowX = (((now - state.windowStartMs) / 60_000f) * dpPerMin).dp
+
+    LaunchedEffect(listState, state.selectedCategoryId) {
+        snapshotFlow {
+            val info = listState.layoutInfo
+            val first = info.visibleItemsInfo.firstOrNull()?.index ?: 0
+            val last = info.visibleItemsInfo.lastOrNull()?.index ?: 20
+            first to last
+        }
+            .distinctUntilChanged()
+            .collect { (first, last) -> onVisibleRangeChanged(first, last) }
+    }
 
     LaunchedEffect(state.dayOffset, state.windowStartMs) {
         if (state.dayOffset == 0) {
-            val mins = ((state.nowMs - state.windowStartMs) / 60_000f).coerceAtLeast(0f)
+            val mins = ((nowFlow.value - state.windowStartMs) / 60_000f).coerceAtLeast(0f)
             val px = with(density) { ((mins - 15f).coerceAtLeast(0f) * dpPerMin).dp.toPx() }
             hScroll.scrollTo(px.toInt())
         } else {
@@ -502,7 +558,6 @@ private fun PhoneEpgTimelineView(
     }
 
     Column(modifier = modifier.fillMaxWidth()) {
-        // Time ruler
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp).height(24.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -529,21 +584,25 @@ private fun PhoneEpgTimelineView(
                             .background(IptvDesignTokens.LiveRed)
                             .padding(horizontal = 6.dp, vertical = 1.dp),
                     ) {
-                        Text(IptvGuideTimeline.formatClockHm(state.nowMs), color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        Text(IptvGuideTimeline.formatClockHm(now), color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                     }
                 }
             }
         }
 
-        // Rows
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             LazyColumn(
+                state = listState,
                 contentPadding = PaddingValues(start = 8.dp, end = 8.dp, bottom = bottomPadding + 16.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                items(state.visibleChannels, key = { "tl_${it.accountId}|${it.channelKey}" }) { ch ->
-                    val progs = state.programsByChannelKey["${ch.accountId}|${ch.channelKey}"].orEmpty()
-                    val liveProg = progs.firstOrNull { it.isLiveAt(state.nowMs) }
+                items(
+                    items = state.visibleChannels,
+                    key = { "tl_${it.accountId}|${it.channelKey}" },
+                    contentType = { "tl_row" },
+                ) { ch ->
+                    val progs = programsMap["${ch.accountId}|${ch.channelKey}"].orEmpty()
+                    val liveProg = progs.firstOrNull { it.isLiveAt(now) }
                     Row(
                         modifier = Modifier.fillMaxWidth().height(54.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -558,19 +617,16 @@ private fun PhoneEpgTimelineView(
                                 .padding(horizontal = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(26.dp)
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(IptvDesignTokens.channelTint(ch.channelKey)),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                if (state.settings.showChannelLogos && !ch.logoUrl.isNullOrBlank()) {
-                                    AsyncImage(model = ch.logoUrl, contentDescription = ch.name, contentScale = ContentScale.Fit, modifier = Modifier.size(22.dp))
-                                } else {
-                                    Text(ch.name.take(2).uppercase(), color = Color.White, fontSize = 9.sp, fontWeight = FontWeight.Bold)
-                                }
-                            }
+                            IptvChannelLogoTile(
+                                channelKey = ch.channelKey,
+                                channelName = ch.name,
+                                logoUrl = ch.logoUrl,
+                                showLogo = state.settings.showChannelLogos,
+                                tileSize = 26.dp,
+                                cornerRadius = 6.dp,
+                                decodeSizePx = 72,
+                                fallbackFontSize = 9.sp,
+                            )
                             Spacer(Modifier.width(6.dp))
                             Text(
                                 text = ch.name,
@@ -605,8 +661,8 @@ private fun PhoneEpgTimelineView(
                                         val x = (((s - state.windowStartMs) / 60_000f) * dpPerMin).dp
                                         val w = (((e - s) / 60_000f) * dpPerMin).dp - 4.dp
                                         if (w < 16.dp) continue
-                                        val live = prog.isLiveAt(state.nowMs)
-                                        val past = prog.isPastAt(state.nowMs)
+                                        val live = prog.isLiveAt(now)
+                                        val past = prog.isPastAt(now)
                                         Box(
                                             modifier = Modifier
                                                 .offset(x = x)
@@ -645,7 +701,7 @@ private fun PhoneEpgTimelineView(
                                                 Box(
                                                     modifier = Modifier
                                                         .align(Alignment.BottomStart)
-                                                        .fillMaxWidth(prog.progressAt(state.nowMs))
+                                                        .fillMaxWidth(prog.progressAt(now))
                                                         .height(2.dp)
                                                         .background(Color.White),
                                                 )

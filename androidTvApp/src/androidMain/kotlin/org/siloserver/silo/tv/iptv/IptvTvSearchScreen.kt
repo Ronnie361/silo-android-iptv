@@ -46,6 +46,7 @@ import org.siloserver.silo.iptv.IptvChannel
 import org.siloserver.silo.iptv.IptvGuideTimeline
 import org.siloserver.silo.iptv.IptvProgram
 import org.siloserver.silo.iptv.repository.IptvSearchResult
+import org.siloserver.silo.iptv.ui.IptvChannelLogoTile
 import org.siloserver.silo.iptv.ui.IptvDesignTokens
 
 /**
@@ -192,19 +193,16 @@ fun IptvTvSearchScreen(
                                     .padding(horizontal = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(32.dp)
-                                        .clip(RoundedCornerShape(7.dp))
-                                        .background(IptvDesignTokens.channelTint(ch.channelKey)),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    if (!ch.logoUrl.isNullOrBlank()) {
-                                        AsyncImage(model = ch.logoUrl, contentDescription = ch.name, contentScale = ContentScale.Fit, modifier = Modifier.size(26.dp))
-                                    } else {
-                                        Text(ch.name.take(3).uppercase(), color = Color.White, fontSize = 8.sp, fontWeight = FontWeight.Bold)
-                                    }
-                                }
+                                IptvChannelLogoTile(
+                                    channelKey = ch.channelKey,
+                                    channelName = ch.name,
+                                    logoUrl = ch.logoUrl,
+                                    showLogo = true,
+                                    tileSize = 32.dp,
+                                    cornerRadius = 7.dp,
+                                    decodeSizePx = 72,
+                                    fallbackFontSize = 8.sp,
+                                )
                                 Spacer(Modifier.width(10.dp))
                                 Column {
                                     Text(

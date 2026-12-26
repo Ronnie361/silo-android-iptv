@@ -55,16 +55,21 @@ fun IptvPhoneRootScreen(
                 } else {
                     IptvPhoneGuideScreen(
                         state = state,
+                        programsFlow = viewModel.programsByChannelKey,
+                        nowFlow = viewModel.nowMs,
+                        bannerFlow = viewModel.bannerMessage,
                         bottomPadding = bottomInset,
                         onSelectCategory = viewModel::selectCategory,
                         onUnlockCategory = viewModel::unlockCategoryWithPin,
                         onSetFilter = viewModel::setFilterChip,
                         onShiftDay = viewModel::shiftDay,
                         onJumpToNow = viewModel::jumpToNow,
+                        onVisibleRangeChanged = viewModel::onVisibleRangeChanged,
                         onWatchLive = { ch, prog ->
-                            val progs = state.programsByChannelKey["${ch.accountId}|${ch.channelKey}"].orEmpty()
-                            val live = prog?.takeIf { it.isLiveAt(state.nowMs) } ?: progs.firstOrNull { it.isLiveAt(state.nowMs) }
-                            val next = progs.firstOrNull { it.startUtcMs >= (live?.endUtcMs ?: state.nowMs) }
+                            val progs = viewModel.programsByChannelKey.value["${ch.accountId}|${ch.channelKey}"].orEmpty()
+                            val now = viewModel.nowMs.value
+                            val live = prog?.takeIf { it.isLiveAt(now) } ?: progs.firstOrNull { it.isLiveAt(now) }
+                            val next = progs.firstOrNull { it.startUtcMs >= (live?.endUtcMs ?: now) }
                             playerController.openLive(ch, state.visibleChannels, live, next)
                             surface = IptvPhoneSurface.PLAYER
                         },
@@ -80,9 +85,11 @@ fun IptvPhoneRootScreen(
             }
 
             IptvPhoneSurface.SEARCH -> {
+                val query by viewModel.searchQuery.collectAsState()
+                val result by viewModel.searchResult.collectAsState()
                 IptvPhoneSearchScreen(
-                    query = state.searchQuery,
-                    result = state.searchResult,
+                    query = query,
+                    result = result,
                     bottomPadding = bottomInset,
                     onQueryChange = viewModel::updateSearchQuery,
                     onWatchChannel = { ch ->
@@ -90,7 +97,8 @@ fun IptvPhoneRootScreen(
                         surface = IptvPhoneSurface.PLAYER
                     },
                     onOpenProgram = { ch, prog ->
-                        if (prog.isPastAt(state.nowMs) && ch.hasArchive && state.settings.catchUpEnabled) {
+                        val now = viewModel.nowMs.value
+                        if (prog.isPastAt(now) && ch.hasArchive && state.settings.catchUpEnabled) {
                             playerController.openCatchUp(ch, prog, state.visibleChannels.ifEmpty { listOf(ch) })
                         } else {
                             playerController.openLive(ch, state.visibleChannels.ifEmpty { listOf(ch) }, prog)

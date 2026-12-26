@@ -1,15 +1,12 @@
 package org.siloserver.silo.tv.iptv
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -30,8 +27,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -52,22 +49,25 @@ import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -75,6 +75,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -84,11 +85,17 @@ import androidx.compose.ui.unit.sp
 import androidx.tv.material3.Icon
 import androidx.tv.material3.Text
 import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
+import coil3.request.crossfade
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import org.siloserver.silo.iptv.IptvChannel
 import org.siloserver.silo.iptv.IptvGuideTimeline
 import org.siloserver.silo.iptv.IptvProgram
+import org.siloserver.silo.iptv.ui.IptvChannelLogoTile
 import org.siloserver.silo.iptv.ui.IptvDesignTokens
+import org.siloserver.silo.iptv.viewmodel.IptvGuideHero
 import org.siloserver.silo.iptv.viewmodel.IptvGuideMode
 import org.siloserver.silo.iptv.viewmodel.IptvGuideUiState
 import org.siloserver.silo.iptv.viewmodel.IptvSidebarCategory
@@ -96,15 +103,27 @@ import org.siloserver.silo.iptv.viewmodel.IptvSidebarCategory
 /**
  * 10-foot Android TV Live TV Guide modeled on `silo-apple`'s
  * `01-guide-categories-focused.png` and `02-guide-epg-focused.png`.
+ *
+ * Optimised for 32-bit Android TV boxes:
+ * - Hero state, mode, clock, EPG map, and banner are observed in scoped child
+ *   composables so D-pad focus moves NEVER recompose the EPG grid or sidebar.
+ * - Sidebar/EPG slide uses GPU-only `graphicsLayer { translationX }` (zero relayout).
+ * - Channel logos are downsampled explicitly via [IptvChannelLogoTile].
  */
 @Composable
 fun IptvTvGuideScreen(
     state: IptvGuideUiState,
+    heroFlow: StateFlow<IptvGuideHero>,
+    modeFlow: StateFlow<IptvGuideMode>,
+    nowFlow: StateFlow<Long>,
+    programsFlow: StateFlow<Map<String, List<IptvProgram>>>,
+    bannerFlow: StateFlow<String?>,
     contentTopInset: Dp,
     onSelectCategory: (String) -> Unit,
     onUnlockCategory: (String, String, (Boolean) -> Unit) -> Unit,
     onSetMode: (IptvGuideMode) -> Unit,
     onHeroFocus: (IptvChannel, IptvProgram?) -> Unit,
+    onVisibleRangeChanged: (Int, Int) -> Unit,
     onWatchLive: (IptvChannel, IptvProgram?) -> Unit,
     onStartOver: (IptvChannel, IptvProgram) -> Unit,
     onToggleFavorite: (IptvChannel) -> Unit,
@@ -120,33 +139,28 @@ fun IptvTvGuideScreen(
     val horizontalScroll = rememberScrollState()
     val density = LocalDensity.current
 
+    val mode by modeFlow.collectAsState()
     val sidebarFocusRequester = remember { FocusRequester() }
     val gridFirstFocusRequester = remember { FocusRequester() }
     var pendingPinCategory by remember { mutableStateOf<IptvSidebarCategory?>(null) }
 
-    val heroChannel = state.hero.channel
-    val heroTint by animateColorAsState(
-        targetValue = IptvDesignTokens.channelTint(heroChannel?.channelKey ?: "default"),
-        animationSpec = IptvDesignTokens.easeTween(500),
-        label = "heroGlowTint",
-    )
-
-    val isSidebarMode = state.mode == IptvGuideMode.SIDEBAR
-    val epgStartPadding by animateDpAsState(
-        targetValue = if (isSidebarMode) IptvDesignTokens.Tv.PageMargin + IptvDesignTokens.Tv.SidebarWidth + 14.dp else IptvDesignTokens.Tv.PageMargin,
-        animationSpec = IptvDesignTokens.easeTween(420),
-        label = "epgLeftSlide",
+    val isSidebarMode = mode == IptvGuideMode.SIDEBAR
+    val shiftPx = with(density) { (IptvDesignTokens.Tv.SidebarWidth + 14.dp).toPx() }
+    val epgTranslationX by animateFloatAsState(
+        targetValue = if (isSidebarMode) shiftPx else 0f,
+        animationSpec = IptvDesignTokens.easeTween(320),
+        label = "epgTranslationX",
     )
     val epgAlpha by animateFloatAsState(
         targetValue = if (isSidebarMode) 0.52f else 1f,
-        animationSpec = IptvDesignTokens.easeTween(420),
+        animationSpec = IptvDesignTokens.easeTween(320),
         label = "epgOpacity",
     )
 
-    // Scroll timeline to current time on open or Jump to Now
+    // Scroll timeline to current time on open or day switch
     LaunchedEffect(state.dayOffset, state.windowStartMs) {
         if (state.dayOffset == 0) {
-            val minutesFromStart = ((state.nowMs - state.windowStartMs) / 60_000f).coerceAtLeast(0f)
+            val minutesFromStart = ((nowFlow.value - state.windowStartMs) / 60_000f).coerceAtLeast(0f)
             val targetPx = with(density) { ((minutesFromStart - 25f).coerceAtLeast(0f) * IptvDesignTokens.Tv.DpPerMinute).dp.toPx() }
             horizontalScroll.scrollTo(targetPx.toInt())
         } else {
@@ -154,7 +168,6 @@ fun IptvTvGuideScreen(
         }
     }
 
-    // Back in EPG grid returns to Categories sidebar
     BackHandler(enabled = !isSidebarMode && pendingPinCategory == null) {
         onSetMode(IptvGuideMode.SIDEBAR)
         runCatching { sidebarFocusRequester.requestFocus() }
@@ -165,28 +178,20 @@ fun IptvTvGuideScreen(
             .fillMaxSize()
             .background(IptvDesignTokens.BackgroundBrush),
     ) {
-        // Dynamic channel-tinted radial hero glow (silo-apple bg.glow)
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(heroTint.copy(alpha = 0.34f), Color.Transparent),
-                    center = Offset(size.width * 0.80f, size.height * 0.24f),
-                    radius = size.width * 0.48f,
-                ),
-                radius = size.width * 0.48f,
-                center = Offset(size.width * 0.80f, size.height * 0.24f),
-            )
-        }
+        // Scoped hero glow layer (only recomposes when hero channel changes)
+        IptvHeroGlowLayer(heroFlow = heroFlow)
 
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(top = contentTopInset),
         ) {
-            // --- Top Hero Banner ---
+            // --- Top Hero Banner (scoped to heroFlow + nowFlow) ---
             IptvGuideHeroSection(
-                state = state,
-                heroTint = heroTint,
+                heroFlow = heroFlow,
+                nowFlow = nowFlow,
+                catchUpEnabled = state.settings.catchUpEnabled,
+                showChannelLogos = state.settings.showChannelLogos,
                 onWatchLive = onWatchLive,
                 onStartOver = onStartOver,
                 onToggleFavorite = onToggleFavorite,
@@ -200,22 +205,24 @@ fun IptvTvGuideScreen(
 
             Spacer(Modifier.height(10.dp))
 
-            // --- Lower Split: Categories Sidebar + Sliding EPG Grid ---
+            // --- Lower Split: Categories Sidebar + GPU-Translated EPG Grid ---
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
             ) {
-                // EPG + Toolbar layer (slides left from x=268dp to x=44dp when entering grid mode)
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(start = epgStartPadding, end = IptvDesignTokens.Tv.PageMargin)
-                        .alpha(epgAlpha),
+                        .padding(horizontal = IptvDesignTokens.Tv.PageMargin)
+                        .graphicsLayer {
+                            translationX = epgTranslationX
+                            alpha = epgAlpha
+                        },
                 ) {
-                    // Toolbar row
                     IptvGuideToolbar(
                         state = state,
+                        nowFlow = nowFlow,
                         showCategoryBackPill = !isSidebarMode,
                         onBackToCategories = {
                             onSetMode(IptvGuideMode.SIDEBAR)
@@ -226,7 +233,7 @@ fun IptvTvGuideScreen(
                         onJumpToNow = {
                             onJumpToNow()
                             scope.launch {
-                                val mins = ((state.nowMs - state.windowStartMs) / 60_000f).coerceAtLeast(0f)
+                                val mins = ((nowFlow.value - state.windowStartMs) / 60_000f).coerceAtLeast(0f)
                                 val px = with(density) { ((mins - 25f).coerceAtLeast(0f) * IptvDesignTokens.Tv.DpPerMinute).dp.toPx() }
                                 horizontalScroll.animateScrollTo(px.toInt())
                             }
@@ -237,13 +244,15 @@ fun IptvTvGuideScreen(
 
                     Spacer(Modifier.height(8.dp))
 
-                    // EPG Timeline Grid
                     IptvEpgGrid(
                         state = state,
+                        programsFlow = programsFlow,
+                        nowFlow = nowFlow,
                         horizontalScroll = horizontalScroll,
                         firstItemFocusRequester = gridFirstFocusRequester,
+                        onVisibleRangeChanged = onVisibleRangeChanged,
                         onFocusEnteredGrid = {
-                            if (isSidebarMode) onSetMode(IptvGuideMode.GRID)
+                            if (modeFlow.value == IptvGuideMode.SIDEBAR) onSetMode(IptvGuideMode.GRID)
                         },
                         onLeftFromFirstColumn = {
                             onSetMode(IptvGuideMode.SIDEBAR)
@@ -261,8 +270,8 @@ fun IptvTvGuideScreen(
                 // Sliding Categories Sidebar (left)
                 androidx.compose.animation.AnimatedVisibility(
                     visible = isSidebarMode,
-                    enter = slideInHorizontally(IptvDesignTokens.easeTween(420)) { -it } + fadeIn(IptvDesignTokens.easeTween(320)),
-                    exit = slideOutHorizontally(IptvDesignTokens.easeTween(420)) { -it } + fadeOut(IptvDesignTokens.easeTween(280)),
+                    enter = slideInHorizontally(IptvDesignTokens.easeTween(320)) { -it } + fadeIn(IptvDesignTokens.easeTween(240)),
+                    exit = slideOutHorizontally(IptvDesignTokens.easeTween(320)) { -it } + fadeOut(IptvDesignTokens.easeTween(220)),
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .padding(start = IptvDesignTokens.Tv.PageMargin)
@@ -290,23 +299,13 @@ fun IptvTvGuideScreen(
             }
         }
 
-        // Transient status / sync banner
-        val banner = state.bannerMessage ?: state.syncStatus.statusMessage
-        if (!banner.isNullOrBlank()) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 16.dp)
-                    .clip(CircleShape)
-                    .background(IptvDesignTokens.HudPanelBg)
-                    .border(0.5.dp, IptvDesignTokens.BorderSubtle, CircleShape)
-                    .padding(horizontal = 16.dp, vertical = 7.dp),
-            ) {
-                Text(text = banner, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-            }
-        }
+        // Scoped transient status / sync banner
+        IptvBannerOverlay(
+            bannerFlow = bannerFlow,
+            syncStatusMessage = state.syncStatus.statusMessage,
+            modifier = Modifier.align(Alignment.BottomCenter),
+        )
 
-        // Parental PIN dialog for locked adult groups
         pendingPinCategory?.let { lockedCat ->
             IptvPinUnlockDialog(
                 categoryName = lockedCat.name,
@@ -322,9 +321,59 @@ fun IptvTvGuideScreen(
 }
 
 @Composable
+private fun IptvHeroGlowLayer(heroFlow: StateFlow<IptvGuideHero>) {
+    val hero by heroFlow.collectAsState()
+    val heroTint by animateColorAsState(
+        targetValue = IptvDesignTokens.channelTint(hero.channel?.channelKey ?: "default"),
+        animationSpec = IptvDesignTokens.easeTween(450),
+        label = "heroGlowTint",
+    )
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .drawWithCache {
+                val center = Offset(size.width * 0.80f, size.height * 0.24f)
+                val radius = size.width * 0.48f
+                val brush = Brush.radialGradient(
+                    colors = listOf(heroTint.copy(alpha = 0.32f), Color.Transparent),
+                    center = center,
+                    radius = radius,
+                )
+                onDrawBehind {
+                    drawCircle(brush = brush, radius = radius, center = center)
+                }
+            },
+    )
+}
+
+@Composable
+private fun IptvBannerOverlay(
+    bannerFlow: StateFlow<String?>,
+    syncStatusMessage: String?,
+    modifier: Modifier = Modifier,
+) {
+    val msg by bannerFlow.collectAsState()
+    val banner = msg ?: syncStatusMessage
+    if (!banner.isNullOrBlank()) {
+        Box(
+            modifier = modifier
+                .padding(bottom = 16.dp)
+                .clip(CircleShape)
+                .background(IptvDesignTokens.HudPanelBg)
+                .border(0.5.dp, IptvDesignTokens.BorderSubtle, CircleShape)
+                .padding(horizontal = 16.dp, vertical = 7.dp),
+        ) {
+            Text(text = banner, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+        }
+    }
+}
+
+@Composable
 private fun IptvGuideHeroSection(
-    state: IptvGuideUiState,
-    heroTint: Color,
+    heroFlow: StateFlow<IptvGuideHero>,
+    nowFlow: StateFlow<Long>,
+    catchUpEnabled: Boolean,
+    showChannelLogos: Boolean,
     onWatchLive: (IptvChannel, IptvProgram?) -> Unit,
     onStartOver: (IptvChannel, IptvProgram) -> Unit,
     onToggleFavorite: (IptvChannel) -> Unit,
@@ -333,14 +382,18 @@ private fun IptvGuideHeroSection(
     onMoveUpToTopMenu: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val channel = state.hero.channel
-    val program = state.hero.program
-    val now = state.nowMs
+    val hero by heroFlow.collectAsState()
+    val now by nowFlow.collectAsState()
+    val channel = hero.channel
+    val program = hero.program
+    val heroTint = remember(channel?.channelKey) {
+        IptvDesignTokens.channelTint(channel?.channelKey ?: "default")
+    }
 
     val isLive = program == null || program.isLiveAt(now)
     val isPast = program != null && program.isPastAt(now)
     val isUpcoming = program != null && program.isUpcomingAt(now)
-    val canArchive = channel?.hasArchive == true && state.settings.catchUpEnabled && program != null
+    val canArchive = channel?.hasArchive == true && catchUpEnabled && program != null
 
     Row(
         modifier = modifier
@@ -355,7 +408,6 @@ private fun IptvGuideHeroSection(
             },
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // Left details
         Column(modifier = Modifier.weight(1f)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -375,12 +427,7 @@ private fun IptvGuideHeroSection(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     if (isLive) {
-                        Box(
-                            modifier = Modifier
-                                .size(5.dp)
-                                .clip(CircleShape)
-                                .background(Color.White),
-                        )
+                        Box(modifier = Modifier.size(5.dp).clip(CircleShape).background(Color.White))
                     }
                     Text(
                         text = pillText,
@@ -423,7 +470,6 @@ private fun IptvGuideHeroSection(
 
             Spacer(Modifier.height(4.dp))
 
-            // Time range + progress bar + badges
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -455,11 +501,7 @@ private fun IptvGuideHeroSection(
                             )
                         }
                         val leftStr = IptvGuideTimeline.formatDurationHuman(program.endUtcMs - now)
-                        Text(
-                            text = "$leftStr left",
-                            color = IptvDesignTokens.TextSecondary,
-                            fontSize = 11.sp,
-                        )
+                        Text(text = "$leftStr left", color = IptvDesignTokens.TextSecondary, fontSize = 11.sp)
                     }
                 } else {
                     Text(
@@ -486,7 +528,6 @@ private fun IptvGuideHeroSection(
 
             Spacer(Modifier.height(8.dp))
 
-            // Action pills row
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -501,8 +542,8 @@ private fun IptvGuideHeroSection(
                         )
                     } else if (isUpcoming && program != null) {
                         IptvTvPillButton(
-                            label = if (state.hero.hasReminder) "Reminder Set" else "Remind Me",
-                            icon = if (state.hero.hasReminder) Icons.Rounded.NotificationsActive else Icons.Rounded.Notifications,
+                            label = if (hero.hasReminder) "Reminder Set" else "Remind Me",
+                            icon = if (hero.hasReminder) Icons.Rounded.NotificationsActive else Icons.Rounded.Notifications,
                             emphasized = true,
                             onClick = { onToggleReminder(channel, program) },
                         )
@@ -524,8 +565,8 @@ private fun IptvGuideHeroSection(
                     }
 
                     IptvTvCircleIconButton(
-                        icon = if (state.hero.isFavorite) Icons.Rounded.Star else Icons.Rounded.StarBorder,
-                        tint = if (state.hero.isFavorite) IptvDesignTokens.WarningYellow else Color.White,
+                        icon = if (hero.isFavorite) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                        tint = if (hero.isFavorite) IptvDesignTokens.WarningYellow else Color.White,
                         onClick = { onToggleFavorite(channel) },
                     )
                 }
@@ -539,30 +580,34 @@ private fun IptvGuideHeroSection(
 
         Spacer(Modifier.width(20.dp))
 
-        // Right-side Preview Tile (540x304pt -> 264x148dp)
+        // Right-side Preview Tile
         Box(
             modifier = Modifier
                 .width(IptvDesignTokens.Tv.HeroPreviewWidth)
                 .height(IptvDesignTokens.Tv.HeroPreviewHeight)
                 .clip(RoundedCornerShape(IptvDesignTokens.Tv.HeroPreviewRadius))
-                .background(
-                    Brush.linearGradient(
-                        listOf(heroTint.copy(alpha = 0.85f), Color(0xFF0A1116)),
-                    ),
-                )
+                .background(Brush.linearGradient(listOf(heroTint.copy(alpha = 0.85f), Color(0xFF0A1116))))
                 .border(0.5.dp, IptvDesignTokens.BorderSubtle, RoundedCornerShape(IptvDesignTokens.Tv.HeroPreviewRadius))
                 .clickable(enabled = channel != null) {
                     if (channel != null) onWatchLive(channel, program)
                 },
         ) {
-            if (state.settings.showChannelLogos && !channel?.logoUrl.isNullOrBlank()) {
+            if (showChannelLogos && !channel?.logoUrl.isNullOrBlank()) {
+                val context = LocalContext.current
+                val logoReq = remember(channel?.logoUrl) {
+                    ImageRequest.Builder(context)
+                        .data(channel?.logoUrl)
+                        .size(192, 192)
+                        .crossfade(false)
+                        .build()
+                }
                 AsyncImage(
-                    model = channel?.logoUrl,
+                    model = logoReq,
                     contentDescription = channel?.name,
                     contentScale = ContentScale.Fit,
                     modifier = Modifier
                         .align(Alignment.Center)
-                        .size(88.dp)
+                        .size(84.dp)
                         .alpha(0.88f),
                 )
             } else {
@@ -575,11 +620,8 @@ private fun IptvGuideHeroSection(
                 )
             }
 
-            // Top badges
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(10.dp),
+                modifier = Modifier.fillMaxWidth().padding(10.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -601,17 +643,11 @@ private fun IptvGuideHeroSection(
                             .background(Color.Black.copy(alpha = 0.55f))
                             .padding(horizontal = 6.dp, vertical = 2.dp),
                     ) {
-                        Text(
-                            text = "CH ${channel.number}",
-                            color = Color.White,
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
+                        Text("CH ${channel.number}", color = Color.White, fontSize = 9.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
 
-            // Bottom gradient + NOW ON label + progress bar
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
@@ -718,11 +754,6 @@ private fun IptvCategoriesSidebar(
             itemsIndexed(categories, key = { _, c -> c.id }) { idx, cat ->
                 val isSelected = cat.id == selectedCategoryId
                 var isFocused by remember { mutableStateOf(false) }
-                val scale by animateFloatAsState(
-                    targetValue = if (isFocused) 1.03f else 1f,
-                    animationSpec = IptvDesignTokens.easeTween(220),
-                    label = "catScale",
-                )
                 val bg = when {
                     isFocused -> IptvDesignTokens.FocusBg
                     isSelected -> IptvDesignTokens.Surface2
@@ -734,7 +765,11 @@ private fun IptvCategoriesSidebar(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(IptvDesignTokens.Tv.CategoryRowHeight)
-                        .scale(scale)
+                        .graphicsLayer {
+                            val s = if (isFocused) 1.02f else 1f
+                            scaleX = s
+                            scaleY = s
+                        }
                         .clip(RoundedCornerShape(IptvDesignTokens.Tv.CategoryRadius))
                         .background(bg)
                         .then(if (idx == 0) Modifier.focusRequester(firstFocusRequester) else Modifier)
@@ -746,11 +781,7 @@ private fun IptvCategoriesSidebar(
                         }
                         .onPreviewKeyEvent { ev ->
                             if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionRight) {
-                                if (cat.isLocked) {
-                                    onSelectCategory(cat)
-                                } else {
-                                    onEnterGrid()
-                                }
+                                if (cat.isLocked) onSelectCategory(cat) else onEnterGrid()
                                 true
                             } else {
                                 false
@@ -800,7 +831,6 @@ private fun IptvCategoriesSidebar(
                 }
             }
 
-            // Bottom Live TV Settings entry (per silo-apple PROMPT.md §2)
             item(key = "__settings__") {
                 Spacer(Modifier.height(6.dp))
                 var isFocused by remember { mutableStateOf(false) }
@@ -838,6 +868,7 @@ private fun IptvCategoriesSidebar(
 @Composable
 private fun IptvGuideToolbar(
     state: IptvGuideUiState,
+    nowFlow: StateFlow<Long>,
     showCategoryBackPill: Boolean,
     onBackToCategories: () -> Unit,
     onOpenSearch: () -> Unit,
@@ -846,6 +877,7 @@ private fun IptvGuideToolbar(
     onShiftDay: (Int) -> Unit,
     onOpenSettings: () -> Unit,
 ) {
+    val now by nowFlow.collectAsState()
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -882,7 +914,7 @@ private fun IptvGuideToolbar(
         ) {
             IptvTvToolbarIcon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, onClick = { onShiftDay(-1) })
             Text(
-                text = IptvGuideTimeline.formatDayLabel(state.nowMs, state.dayOffset),
+                text = IptvGuideTimeline.formatDayLabel(now, state.dayOffset),
                 color = IptvDesignTokens.TextPrimary,
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Medium,
@@ -897,8 +929,11 @@ private fun IptvGuideToolbar(
 @Composable
 private fun IptvEpgGrid(
     state: IptvGuideUiState,
+    programsFlow: StateFlow<Map<String, List<IptvProgram>>>,
+    nowFlow: StateFlow<Long>,
     horizontalScroll: androidx.compose.foundation.ScrollState,
     firstItemFocusRequester: FocusRequester,
+    onVisibleRangeChanged: (Int, Int) -> Unit,
     onFocusEnteredGrid: () -> Unit,
     onLeftFromFirstColumn: () -> Unit,
     onHeroFocus: (IptvChannel, IptvProgram?) -> Unit,
@@ -906,12 +941,29 @@ private fun IptvEpgGrid(
     onStartOver: (IptvChannel, IptvProgram) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val programsMap by programsFlow.collectAsState()
+    val now by nowFlow.collectAsState()
+    val listState = rememberLazyListState()
+    val density = LocalDensity.current
+
+    // Report visible rows lazily so SQLite only loads EPG around the viewport
+    LaunchedEffect(listState, state.selectedCategoryId) {
+        snapshotFlow {
+            val info = listState.layoutInfo
+            val first = info.visibleItemsInfo.firstOrNull()?.index ?: 0
+            val last = info.visibleItemsInfo.lastOrNull()?.index ?: 20
+            first to last
+        }
+            .distinctUntilChanged()
+            .collect { (first, last) -> onVisibleRangeChanged(first, last) }
+    }
+
     val windowMinutes = ((state.windowEndMs - state.windowStartMs) / 60_000L).toInt().coerceAtLeast(60)
     val slotCount = windowMinutes / IptvDesignTokens.Tv.MinutesPerSlot
     val slotWidthDp = (IptvDesignTokens.Tv.MinutesPerSlot * IptvDesignTokens.Tv.DpPerMinute).dp
     val trackWidthDp = (windowMinutes * IptvDesignTokens.Tv.DpPerMinute).dp
-    val nowOffsetMinutes = ((state.nowMs - state.windowStartMs) / 60_000f)
-    val showNowLine = state.nowMs in state.windowStartMs..state.windowEndMs
+    val nowOffsetMinutes = ((now - state.windowStartMs) / 60_000f)
+    val showNowLine = now in state.windowStartMs..state.windowEndMs
     val nowLineXDp = (nowOffsetMinutes * IptvDesignTokens.Tv.DpPerMinute).dp
 
     if (state.visibleChannels.isEmpty()) {
@@ -975,7 +1027,7 @@ private fun IptvEpgGrid(
                             .padding(horizontal = 6.dp, vertical = 1.dp),
                     ) {
                         Text(
-                            text = IptvGuideTimeline.formatClockHm(state.nowMs),
+                            text = IptvGuideTimeline.formatClockHm(now),
                             color = Color.White,
                             fontSize = 9.sp,
                             fontWeight = FontWeight.Bold,
@@ -987,13 +1039,13 @@ private fun IptvEpgGrid(
 
         Spacer(Modifier.height(4.dp))
 
-        // Channel Rows + Glowing Now Line overlay
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f),
         ) {
             LazyColumn(
+                state = listState,
                 modifier = Modifier.fillMaxSize(),
                 verticalArrangement = Arrangement.spacedBy(IptvDesignTokens.Tv.RowGap),
                 contentPadding = PaddingValues(bottom = 28.dp),
@@ -1001,14 +1053,15 @@ private fun IptvEpgGrid(
                 itemsIndexed(
                     items = state.visibleChannels,
                     key = { _, ch -> "${ch.accountId}|${ch.channelKey}" },
+                    contentType = { _, _ -> "epg_row" },
                 ) { rowIdx, channel ->
-                    val progs = state.programsByChannelKey["${channel.accountId}|${channel.channelKey}"].orEmpty()
+                    val progs = programsMap["${channel.accountId}|${channel.channelKey}"].orEmpty()
                     IptvEpgChannelRow(
                         channel = channel,
                         programs = progs,
                         windowStartMs = state.windowStartMs,
                         windowEndMs = state.windowEndMs,
-                        nowMs = state.nowMs,
+                        nowMs = now,
                         trackWidthDp = trackWidthDp,
                         showLogos = state.settings.showChannelLogos,
                         horizontalScroll = horizontalScroll,
@@ -1022,9 +1075,7 @@ private fun IptvEpgGrid(
                 }
             }
 
-            // Vertical red Now Line anchored to horizontal scroll position
             if (showNowLine) {
-                val density = LocalDensity.current
                 val scrollDp = with(density) { horizontalScroll.value.toDp() }
                 val lineX = IptvDesignTokens.Tv.ChannelColumnWidth + 8.dp + nowLineXDp - scrollDp
                 if (lineX > IptvDesignTokens.Tv.ChannelColumnWidth + 4.dp) {
@@ -1058,7 +1109,7 @@ private fun IptvEpgChannelRow(
     onWatchLive: (IptvChannel, IptvProgram?) -> Unit,
     onStartOver: (IptvChannel, IptvProgram) -> Unit,
 ) {
-    val liveProgram = programs.firstOrNull { it.isLiveAt(nowMs) }
+    val liveProgram = remember(programs, nowMs) { programs.firstOrNull { it.isLiveAt(nowMs) } }
     var channelFocused by remember { mutableStateOf(false) }
 
     Row(
@@ -1102,32 +1153,16 @@ private fun IptvEpgChannelRow(
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.width(24.dp),
             )
-            // Logo tile
-            Box(
-                modifier = Modifier
-                    .size(28.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(IptvDesignTokens.channelTint(channel.channelKey)),
-                contentAlignment = Alignment.Center,
-            ) {
-                if (showLogos && !channel.logoUrl.isNullOrBlank()) {
-                    AsyncImage(
-                        model = channel.logoUrl,
-                        contentDescription = channel.name,
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier
-                            .size(24.dp)
-                            .padding(2.dp),
-                    )
-                } else {
-                    Text(
-                        text = channel.name.take(3).uppercase(),
-                        color = Color.White,
-                        fontSize = 8.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
-            }
+            IptvChannelLogoTile(
+                channelKey = channel.channelKey,
+                channelName = channel.name,
+                logoUrl = channel.logoUrl,
+                showLogo = showLogos,
+                tileSize = 28.dp,
+                cornerRadius = 6.dp,
+                decodeSizePx = 72,
+                fallbackFontSize = 8.sp,
+            )
             Spacer(Modifier.width(7.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
@@ -1316,11 +1351,6 @@ internal fun IptvTvPillButton(
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
-    val scale by animateFloatAsState(
-        targetValue = if (focused) 1.04f else 1f,
-        animationSpec = IptvDesignTokens.easeTween(200),
-        label = "pillScale",
-    )
     val bg = when {
         focused -> IptvDesignTokens.FocusBg
         emphasized -> Color.White.copy(alpha = 0.92f)
@@ -1331,7 +1361,11 @@ internal fun IptvTvPillButton(
     Row(
         modifier = Modifier
             .height(30.dp)
-            .scale(scale)
+            .graphicsLayer {
+                val s = if (focused) 1.03f else 1f
+                scaleX = s
+                scaleY = s
+            }
             .clip(CircleShape)
             .background(bg)
             .onFocusChanged { focused = it.isFocused }
@@ -1355,15 +1389,14 @@ internal fun IptvTvCircleIconButton(
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
-    val scale by animateFloatAsState(
-        targetValue = if (focused) 1.06f else 1f,
-        animationSpec = IptvDesignTokens.easeTween(200),
-        label = "iconScale",
-    )
     Box(
         modifier = Modifier
             .size(30.dp)
-            .scale(scale)
+            .graphicsLayer {
+                val s = if (focused) 1.05f else 1f
+                scaleX = s
+                scaleY = s
+            }
             .clip(CircleShape)
             .background(if (focused) IptvDesignTokens.FocusBg else IptvDesignTokens.Surface2)
             .onFocusChanged { focused = it.isFocused }

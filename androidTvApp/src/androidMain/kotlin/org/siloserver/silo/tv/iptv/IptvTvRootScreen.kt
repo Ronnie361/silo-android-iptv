@@ -22,9 +22,6 @@ private enum class IptvTvSurface { GUIDE, SEARCH, SETTINGS, PLAYER }
 
 /**
  * Root composable mounted by the `Live TV` tab inside `TvMainShell`.
- *
- * Manages transitions between Guide, Search, Live TV Settings, and the
- * full-screen Live Player cleanly without modifying Silo's VOD player or routes.
  */
 @Composable
 fun IptvTvRootScreen(
@@ -58,16 +55,23 @@ fun IptvTvRootScreen(
                 } else {
                     IptvTvGuideScreen(
                         state = state,
+                        heroFlow = viewModel.heroState,
+                        modeFlow = viewModel.guideMode,
+                        nowFlow = viewModel.nowMs,
+                        programsFlow = viewModel.programsByChannelKey,
+                        bannerFlow = viewModel.bannerMessage,
                         contentTopInset = contentTopInset,
                         onSelectCategory = viewModel::selectCategory,
                         onUnlockCategory = viewModel::unlockCategoryWithPin,
                         onSetMode = viewModel::setMode,
                         onHeroFocus = { ch, prog -> viewModel.onHeroFocused(ch, prog) },
+                        onVisibleRangeChanged = viewModel::onVisibleRangeChanged,
                         onWatchLive = { ch, prog ->
-                            val progs = state.programsByChannelKey["${ch.accountId}|${ch.channelKey}"].orEmpty()
-                            val live = prog?.takeIf { it.isLiveAt(state.nowMs) }
-                                ?: progs.firstOrNull { it.isLiveAt(state.nowMs) }
-                            val next = progs.firstOrNull { it.startUtcMs >= (live?.endUtcMs ?: state.nowMs) }
+                            val progs = viewModel.programsByChannelKey.value["${ch.accountId}|${ch.channelKey}"].orEmpty()
+                            val now = viewModel.nowMs.value
+                            val live = prog?.takeIf { it.isLiveAt(now) }
+                                ?: progs.firstOrNull { it.isLiveAt(now) }
+                            val next = progs.firstOrNull { it.startUtcMs >= (live?.endUtcMs ?: now) }
                             playerController.openLive(ch, state.visibleChannels, live, next)
                             surface = IptvTvSurface.PLAYER
                         },
@@ -88,9 +92,11 @@ fun IptvTvRootScreen(
             }
 
             IptvTvSurface.SEARCH -> {
+                val query by viewModel.searchQuery.collectAsState()
+                val result by viewModel.searchResult.collectAsState()
                 IptvTvSearchScreen(
-                    query = state.searchQuery,
-                    result = state.searchResult,
+                    query = query,
+                    result = result,
                     contentTopInset = contentTopInset,
                     onQueryChange = viewModel::updateSearchQuery,
                     onWatchChannel = { ch ->
@@ -98,7 +104,8 @@ fun IptvTvRootScreen(
                         surface = IptvTvSurface.PLAYER
                     },
                     onOpenProgram = { ch, prog ->
-                        if (prog.isPastAt(state.nowMs) && ch.hasArchive && state.settings.catchUpEnabled) {
+                        val now = viewModel.nowMs.value
+                        if (prog.isPastAt(now) && ch.hasArchive && state.settings.catchUpEnabled) {
                             playerController.openCatchUp(ch, prog, state.visibleChannels.ifEmpty { listOf(ch) })
                         } else {
                             playerController.openLive(ch, state.visibleChannels.ifEmpty { listOf(ch) }, prog)
