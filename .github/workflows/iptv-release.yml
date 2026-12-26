@@ -1,0 +1,94 @@
+name: IPTV Debug APK Release
+
+# Builds the Phone and Android TV debug APKs on every push to the `iptv` branch
+# (or manual dispatch) and publishes them to the rolling `iptv-latest` GitHub
+# pre-release so they can be downloaded directly on Android devices and TVs.
+
+on:
+  push:
+    branches:
+      - iptv
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: iptv-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-publish:
+    name: Build & Publish IPTV APKs
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a117db26eec54c8faaf5aceb # v6.5.0
+
+      - name: Run IPTV unit tests
+        run: |
+          ./gradlew \
+            :shared:testDebugUnitTest --tests "org.siloserver.silo.iptv.*" \
+            :android-shared:testDebugUnitTest --tests "org.siloserver.silo.iptv.*" \
+            --max-workers=2
+
+      - name: Assemble Android TV & Phone debug APKs
+        run: |
+          ./gradlew \
+            -Dorg.gradle.jvmargs="-Xmx4g -Dfile.encoding=UTF-8" \
+            :androidTvApp:assembleDebug \
+            :androidApp:assembleDebug \
+            --max-workers=2
+
+      - name: Collect release APKs
+        run: |
+          mkdir -p dist-apks
+          cp androidApp/build/outputs/apk/debug/androidApp-universal-debug.apk dist-apks/silo-android-iptv-phone-universal.apk
+          cp androidApp/build/outputs/apk/debug/androidApp-arm64-v8a-debug.apk dist-apks/silo-android-iptv-phone-arm64.apk
+          cp androidTvApp/build/outputs/apk/debug/androidTvApp-universal-debug.apk dist-apks/silo-android-iptv-tv-universal.apk
+          cp androidTvApp/build/outputs/apk/debug/androidTvApp-arm64-v8a-debug.apk dist-apks/silo-android-iptv-tv-arm64.apk
+          ls -lh dist-apks/
+
+      - name: Publish rolling GitHub pre-release (iptv-latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          TAG="iptv-latest"
+          SHORT_SHA="${COMMIT_SHA:0:9}"
+          NOTES=$(cat <<EOF
+          Latest IPTV build from branch \`iptv\` (\`${SHORT_SHA}\`).
+
+          ### Downloads
+          - **Phone / Tablet (recommended 64-bit):** \`silo-android-iptv-phone-arm64.apk\`
+          - **Phone / Tablet (all ABIs):** \`silo-android-iptv-phone-universal.apk\`
+          - **Android TV (recommended 64-bit):** \`silo-android-iptv-tv-arm64.apk\`
+          - **Android TV (all ABIs):** \`silo-android-iptv-tv-universal.apk\`
+          EOF
+          )
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist-apks/*.apk --clobber
+            gh release edit "${TAG}" \
+              --title "Silo Android IPTV (Latest)" \
+              --notes "${NOTES}" \
+              --target "${COMMIT_SHA}" \
+              --prerelease
+          else
+            gh release create "${TAG}" dist-apks/*.apk \
+              --title "Silo Android IPTV (Latest)" \
+              --notes "${NOTES}" \
+              --target "${COMMIT_SHA}" \
+              --prerelease
+          fi

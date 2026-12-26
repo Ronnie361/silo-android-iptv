@@ -12,6 +12,7 @@ All Live TV / IPTV code lives in dedicated, isolated paths so future merges from
 - `android-shared/src/androidUnitTest/kotlin/org/siloserver/silo/iptv/**` — XMLTV gzip/window & MockWebServer request-budget tests
 - `androidTvApp/src/androidMain/kotlin/org/siloserver/silo/tv/iptv/**` + `IptvTvShellExt.kt` — Android TV 10-foot UI matching `b78691/silo-apple`
 - `androidApp/src/androidMain/kotlin/org/siloserver/silo/android/iptv/**` — responsive Phone & Tablet Live TV UI
+- `.github/workflows/iptv-release.yml` — fork CI workflow building & publishing TV + Phone APKs to `iptv-latest` GitHub pre-release
 
 ## Tagged Upstream Hooks (`// IPTV-HOOK:`)
 Run `git grep -n "IPTV-HOOK"` to locate every single line added to upstream files:
