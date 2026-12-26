@@ -151,6 +151,7 @@ private fun neutralGlassStyle(glassShape: ContinuousRoundedCornerShape, depth: F
 private fun Modifier.glassMaterial(cornerRadius: Dp?, selection: GlassSelection?, glow: () -> Float): Modifier {
     val shader = remember { RuntimeShader(GlassMaterialShader) }
     return graphicsLayer {
+        clip = true
         val inset = EdgeOutset.toPx()
         shader.setFloatUniform("capsule", inset, inset, size.width - inset, size.height - inset)
         val capsuleRadius = (size.minDimension - inset * 2) / 2f

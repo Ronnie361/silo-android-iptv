@@ -123,8 +123,14 @@ internal class TabBarMotion(private val scope: CoroutineScope) {
 internal fun Modifier.tabBarLens(lens: () -> Rect, lift: () -> Float): Modifier {
     val shader = remember { RuntimeShader(TabBarLensShader) }
     return graphicsLayer {
+        // IPTV-HOOK: Clip RenderEffect layer strictly to the outset bar bounds so HWUI/Skia
+        // never clamps the top pixel row across the full viewport during tab switches.
+        clip = true
         val amount = lift()
-        if (amount <= 0.01f) return@graphicsLayer
+        if (amount <= 0.01f) {
+            renderEffect = null
+            return@graphicsLayer
+        }
         val bounds = lens()
         shader.setFloatUniform("center", bounds.center.x, bounds.center.y)
         shader.setFloatUniform("halfSize", bounds.width / 2f, bounds.height / 2f)

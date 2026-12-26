@@ -59,6 +59,7 @@ import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
@@ -343,7 +344,10 @@ fun SiloBottomNavBar(
         val presence = { presenceAnimation.value.coerceIn(0f, 1f) }
         val shownAccessory = accessory ?: lastAccessory[0]?.takeIf { presenceAnimation.value > 0.001f }
 
-        val barWidth = (maxWidth - BarMargin * 2).coerceAtMost(BarExpandedMaxWidth)
+        // IPTV-HOOK: Give 6-tab bar (with Live TV) comfortable horizontal breathing room.
+        val effectiveMargin = if (tabs.size >= 6) 12.dp else BarMargin
+        val effectiveMaxWidth = if (tabs.size >= 6) 432.dp else BarExpandedMaxWidth
+        val barWidth = (maxWidth - effectiveMargin * 2).coerceAtMost(effectiveMaxWidth)
         val inlineWidth = maxWidth - MinimizedMargin * 2 - MinimizedSize - InlineAccessoryGap
 
         Layout(
@@ -552,7 +556,10 @@ private class TabBarGeometry(
     private val expanded = expandedWidth.toPx()
     private val slots = expanded - SelectionInset.toPx() * 2
     // iOS's pills are a little wider than an even share, so neighbours overlap.
-    private val pillWidth = max(slots / tabCount.coerceAtLeast(1) + 7.dp.toPx(), 86.dp.toPx()).coerceAtMost(slots)
+    // IPTV-HOOK: Lower min pill width for 6 tabs so the lens pill never clips adjacent labels.
+    private val minPillWidth = if (tabCount >= 6) 60.dp.toPx() else 86.dp.toPx()
+    private val pillExtra = if (tabCount >= 6) 4.dp.toPx() else 7.dp.toPx()
+    private val pillWidth = max(slots / tabCount.coerceAtLeast(1) + pillExtra, minPillWidth).coerceAtMost(slots)
     private val pitch = if (tabCount > 1) (slots - pillWidth) / (tabCount - 1) else 0f
     private val firstCenter = SelectionInset.toPx() + pillWidth / 2f
 
@@ -656,6 +663,7 @@ private fun TabCapsule(
             Modifier
                 .fillMaxSize()
                 .outset(LensOverhang)
+                .clipToBounds() // IPTV-HOOK: prevent RenderEffect/hazeBlur vertical clamp glitch on tab switch
                 .then(
                     if (supportsLiquidGlass && lensBackdrop != null) {
                         Modifier.tabBarLens(lens = { geometry.lens().translate(overhang, overhang) }, lift = { motion.lift })
@@ -666,7 +674,12 @@ private fun TabCapsule(
         ) {
             val isLifted by remember(motion) { derivedStateOf { motion.lift > 0.01f } }
             if (lensBackdrop != null && isLifted) {
-                Box(Modifier.fillMaxSize().hazeBlur(HazeInput.Sources(lensBackdrop), SharpBackdropStyle))
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .clipToBounds() // IPTV-HOOK: clip sharp backdrop strictly to bar bounds
+                        .hazeBlur(HazeInput.Sources(lensBackdrop), SharpBackdropStyle),
+                )
             }
             Box(Modifier.fillMaxSize().padding(LensOverhang)) {
                 val selection = remember(geometry, motion, lensBackdrop) {
