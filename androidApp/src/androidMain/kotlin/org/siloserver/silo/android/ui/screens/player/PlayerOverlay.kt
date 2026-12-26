@@ -419,6 +419,9 @@ fun PlayerOverlay(
                 // during the initial load a stray volume swipe must not close the
                 // player.
                 dismissEnabled = state.isPlaying || state.isPaused,
+                // IPTV-HOOK: Enable left-side vertical swipe brightness control
+                brightnessFraction = brightnessFraction,
+                onSetBrightness = onSetBrightness,
                 modifier = Modifier.zIndex(0f),
             )
         }

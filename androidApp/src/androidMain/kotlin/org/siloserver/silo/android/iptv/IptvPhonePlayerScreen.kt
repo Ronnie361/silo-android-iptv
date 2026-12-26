@@ -5,7 +5,11 @@ package org.siloserver.silo.android.iptv
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.media.AudioManager
+import android.provider.Settings
+import android.view.HapticFeedbackConstants
 import android.view.ViewGroup
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -16,6 +20,8 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -35,6 +41,12 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.VolumeDown
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.BrightnessHigh
+import androidx.compose.material.icons.rounded.BrightnessLow
+import androidx.compose.material.icons.rounded.BrightnessMedium
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Forward30
@@ -57,6 +69,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -66,6 +79,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -74,6 +89,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.delay
+import kotlin.math.roundToInt
 import org.siloserver.silo.iptv.IptvChannel
 import org.siloserver.silo.iptv.IptvGuideTimeline
 import org.siloserver.silo.iptv.player.IptvPlaybackPhase
@@ -108,15 +124,46 @@ fun IptvPhonePlayerScreen(
         }
     }
 
+    val context = LocalContext.current
     val view = LocalView.current
+    val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
+    var gestureHudKind by remember { mutableStateOf<String?>(null) } // "volume" | "brightness"
+    var gestureHudLevel by remember { mutableFloatStateOf(0.5f) }
+    var gestureDragActive by remember { mutableStateOf(false) }
+    var currentBrightness by remember {
+        mutableFloatStateOf(
+            runCatching {
+                val raw = Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128)
+                (raw / 255f).coerceIn(0.05f, 1f)
+            }.getOrDefault(0.5f),
+        )
+    }
+
+    LaunchedEffect(gestureDragActive) {
+        if (!gestureDragActive && gestureHudKind != null) {
+            delay(750L)
+            gestureHudKind = null
+        }
+    }
+
     DisposableEffect(view) {
         val window = view.context.findActivityWindow()
+        val originalBrightness = window?.attributes?.screenBrightness
+            ?: WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        if (originalBrightness > 0f) {
+            currentBrightness = originalBrightness.coerceIn(0.02f, 1f)
+        }
         val controllerCompat = window?.let { WindowCompat.getInsetsController(it, view) }
         controllerCompat?.apply {
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             hide(WindowInsetsCompat.Type.systemBars())
         }
         onDispose {
+            window?.let { w ->
+                val attrs = w.attributes
+                attrs.screenBrightness = originalBrightness
+                w.attributes = attrs
+            }
             controllerCompat?.show(WindowInsetsCompat.Type.systemBars())
             controller.stopAndRelease()
         }
@@ -134,16 +181,101 @@ fun IptvPhonePlayerScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-            ) {
-                if (activeSheet != PhonePlayerSheet.NONE) {
-                    activeSheet = PhonePlayerSheet.NONE
-                } else {
-                    controlsVisible = !controlsVisible
-                    lastTapMs = System.currentTimeMillis()
-                }
+            .pointerInput(Unit) {
+                detectTapGestures(
+                    onTap = {
+                        if (activeSheet != PhonePlayerSheet.NONE) {
+                            activeSheet = PhonePlayerSheet.NONE
+                        } else {
+                            controlsVisible = !controlsVisible
+                            lastTapMs = System.currentTimeMillis()
+                        }
+                    },
+                    onDoubleTap = { offset ->
+                        if (activeSheet == PhonePlayerSheet.NONE) {
+                            when {
+                                offset.x < size.width * 0.32f -> {
+                                    controller.seekRelative(-10_000L)
+                                    view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                                }
+                                offset.x > size.width * 0.68f -> {
+                                    controller.seekRelative(10_000L)
+                                    view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                                }
+                                else -> controller.togglePlayPause()
+                            }
+                        }
+                    },
+                )
+            }
+            .pointerInput(Unit) {
+                var dragMode: String? = null
+                var totalDy = 0f
+                var startVol = 0
+                var lastVol = 0
+                var startBright = 0.5f
+                detectVerticalDragGestures(
+                    onDragStart = { start ->
+                        if (activeSheet != PhonePlayerSheet.NONE) {
+                            dragMode = null
+                            return@detectVerticalDragGestures
+                        }
+                        totalDy = 0f
+                        dragMode = when {
+                            start.x < size.width * 0.35f -> {
+                                startBright = currentBrightness
+                                "brightness"
+                            }
+                            start.x > size.width * 0.65f -> {
+                                startVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                                lastVol = startVol
+                                "volume"
+                            }
+                            else -> null
+                        }
+                    },
+                    onDragEnd = {
+                        dragMode = null
+                        gestureDragActive = false
+                    },
+                    onDragCancel = {
+                        dragMode = null
+                        gestureDragActive = false
+                    },
+                    onVerticalDrag = { change, dragAmount ->
+                        val mode = dragMode ?: return@detectVerticalDragGestures
+                        change.consume()
+                        totalDy += dragAmount
+                        val fullRangePx = minOf(size.height * 0.6f, 280.dp.toPx()).coerceAtLeast(1f)
+                        when (mode) {
+                            "brightness" -> {
+                                val next = (startBright - totalDy / fullRangePx).coerceIn(0.02f, 1f)
+                                currentBrightness = next
+                                view.context.findActivityWindow()?.let { w ->
+                                    val attrs = w.attributes
+                                    attrs.screenBrightness = next
+                                    w.attributes = attrs
+                                }
+                                gestureHudKind = "brightness"
+                                gestureHudLevel = next
+                                gestureDragActive = true
+                            }
+                            "volume" -> {
+                                val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                                val target = (startVol + (-totalDy / fullRangePx * maxVol).roundToInt())
+                                    .coerceIn(0, maxVol)
+                                if (target != lastVol) {
+                                    audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
+                                    lastVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                }
+                                gestureHudKind = "volume"
+                                gestureHudLevel = lastVol.toFloat() / maxVol
+                                gestureDragActive = true
+                            }
+                        }
+                    },
+                )
             },
     ) {
         key(state.playerGeneration) {
@@ -164,6 +296,64 @@ fun IptvPhonePlayerScreen(
                 },
                 modifier = Modifier.fillMaxSize(),
             )
+        }
+
+        // Brightness / Volume gesture HUD pill
+        AnimatedVisibility(
+            visible = gestureHudKind != null,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 24.dp),
+        ) {
+            val isBright = gestureHudKind == "brightness"
+            val icon = if (isBright) {
+                when {
+                    gestureHudLevel < 0.34f -> Icons.Rounded.BrightnessLow
+                    gestureHudLevel < 0.67f -> Icons.Rounded.BrightnessMedium
+                    else -> Icons.Rounded.BrightnessHigh
+                }
+            } else {
+                when {
+                    gestureHudLevel <= 0f -> Icons.AutoMirrored.Rounded.VolumeOff
+                    gestureHudLevel < 0.5f -> Icons.AutoMirrored.Rounded.VolumeDown
+                    else -> Icons.AutoMirrored.Rounded.VolumeUp
+                }
+            }
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(IptvDesignTokens.HudPanelBg)
+                    .border(1.dp, IptvDesignTokens.BorderSubtle, RoundedCornerShape(20.dp))
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                Box(
+                    modifier = Modifier
+                        .width(136.dp)
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(Color.White.copy(alpha = 0.25f)),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(136.dp * gestureHudLevel.coerceIn(0f, 1f))
+                            .height(4.dp)
+                            .background(Color.White),
+                    )
+                }
+                Text(
+                    text = "${(gestureHudLevel * 100).roundToInt()}%",
+                    color = Color.White,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.width(34.dp),
+                )
+            }
         }
 
         // Buffering / Error overlay

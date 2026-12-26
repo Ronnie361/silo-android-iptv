@@ -33,6 +33,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeDown
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.BrightnessHigh
+import androidx.compose.material.icons.filled.BrightnessLow
+import androidx.compose.material.icons.filled.BrightnessMedium
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material3.Icon
@@ -124,6 +127,9 @@ fun PlayerGestureHandler(
     // swipe that drifts inward would otherwise be read as "close the
     // player" — which then strands the user (Jim, Fold).
     dismissEnabled: Boolean = true,
+    // IPTV-HOOK: Left-side vertical drag brightness gesture support.
+    brightnessFraction: Float = 0.5f,
+    onSetBrightness: ((Float) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -142,6 +148,8 @@ fun PlayerGestureHandler(
     // (keyed on Unit), so read the latest dismiss gate through rememberUpdatedState
     // — otherwise a value captured while buffering would stick after playback.
     val currentDismissEnabled by rememberUpdatedState(dismissEnabled)
+    val currentBrightnessFraction by rememberUpdatedState(brightnessFraction)
+    val currentOnSetBrightness by rememberUpdatedState(onSetBrightness)
 
     var suppressTapAfterFastForwardHold by remember { mutableStateOf(false) }
     val ownership = remember { PlayerGestureOwnership() }
@@ -173,6 +181,17 @@ fun PlayerGestureHandler(
         if (!volumeDragActive) {
             delay(VolumeHudLingerMs)
             volumeHudVisible = false
+        }
+    }
+
+    // IPTV-HOOK: Brightness HUD shown while a left-side vertical drag is active.
+    var brightnessDragActive by remember { mutableStateOf(false) }
+    var brightnessHudVisible by remember { mutableStateOf(false) }
+    var brightnessHudLevel by remember { mutableFloatStateOf(brightnessFraction.coerceIn(0f, 1f)) }
+    LaunchedEffect(brightnessDragActive) {
+        if (!brightnessDragActive) {
+            delay(VolumeHudLingerMs)
+            brightnessHudVisible = false
         }
     }
 
@@ -296,11 +315,14 @@ fun PlayerGestureHandler(
                 var totalDrag = Offset.Zero
                 var volumeStartIndex = 0
                 var volumeIndex = 0
+                var brightnessStart = 0.5f
+                var brightnessLastStep = -1
                 val edgeZonePx = EdgeZoneWidthDp.dp.toPx()
                 val dismissThresholdPx = DismissDragThresholdDp.dp.toPx()
                 fun endDrag() {
                     mode = VerticalDragMode.None
                     volumeDragActive = false
+                    brightnessDragActive = false
                     dismissProgress = 0f
                     dismissArmed = false
                 }
@@ -308,14 +330,22 @@ fun PlayerGestureHandler(
                     ownership = ownership,
                     onDragStart = { start ->
                         totalDrag = Offset.Zero
+                        val zoneWidth = maxOf(edgeZonePx, size.width * SideGestureZoneFraction)
                         mode = verticalDragMode(
                             startX = start.x,
                             width = size.width.toFloat(),
-                            edgeZonePx = edgeZonePx,
+                            edgeZonePx = zoneWidth,
                         )
-                        if (mode == VerticalDragMode.Volume) {
-                            volumeStartIndex = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-                            volumeIndex = volumeStartIndex
+                        when (mode) {
+                            VerticalDragMode.Volume -> {
+                                volumeStartIndex = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                                volumeIndex = volumeStartIndex
+                            }
+                            VerticalDragMode.Brightness -> {
+                                brightnessStart = currentBrightnessFraction.coerceIn(0.02f, 1f)
+                                brightnessLastStep = (brightnessStart * 20f).roundToInt()
+                            }
+                            else -> Unit
                         }
                     },
                     onDragEnd = {
@@ -331,6 +361,27 @@ fun PlayerGestureHandler(
                         change.consume()
                         totalDrag += change.position - change.previousPosition
                         when (mode) {
+                            VerticalDragMode.Brightness -> {
+                                val apply = currentOnSetBrightness ?: return@detectOwnedVerticalDrag
+                                val fullRangePx = minOf(
+                                    size.height * VolumeFullRangeHeightFraction,
+                                    VolumeFullRangeMaxDp.dp.toPx(),
+                                )
+                                val delta = if (fullRangePx > 0f) -totalDrag.y / fullRangePx else 0f
+                                val next = (brightnessStart + delta).coerceIn(0.02f, 1f)
+                                apply(next)
+                                val step = (next * 20f).roundToInt()
+                                if (step != brightnessLastStep) {
+                                    if (next <= 0.02f || next >= 1f) {
+                                        view.performGestureHaptic(GestureHaptic.VolumeLimit)
+                                    }
+                                    brightnessLastStep = step
+                                }
+                                brightnessHudLevel = next
+                                brightnessDragActive = true
+                                brightnessHudVisible = true
+                                volumeHudVisible = false
+                            }
                             VerticalDragMode.Volume -> {
                                 // Map the whole drag (not each event) onto the
                                 // volume range, so slow drags still move it and
@@ -356,6 +407,7 @@ fun PlayerGestureHandler(
                                 volumeHudLevel = if (maxIndex > 0) newIndex.toFloat() / maxIndex else 0f
                                 volumeDragActive = true
                                 volumeHudVisible = true
+                                brightnessHudVisible = false
                             }
                             VerticalDragMode.DismissCandidate -> if (currentDismissEnabled) {
                                 val dy = totalDrag.y
@@ -388,6 +440,18 @@ fun PlayerGestureHandler(
                 .padding(top = 24.dp),
         ) {
             VolumeHud(level = volumeHudLevel)
+        }
+
+        AnimatedVisibility(
+            visible = brightnessHudVisible,
+            enter = fadeIn(animationSpec = tween(durationMillis = 120)),
+            exit = fadeOut(animationSpec = tween(durationMillis = 200)),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .padding(top = 24.dp),
+        ) {
+            BrightnessHud(level = brightnessHudLevel)
         }
 
         // Fades in over the first part of the drag so a short, stray swipe
@@ -503,6 +567,50 @@ private fun VolumeHud(level: Float) {
     }
 }
 
+/** Horizontal level pill for the left-side brightness drag. */
+@Composable
+private fun BrightnessHud(level: Float) {
+    val shape = RoundedCornerShape(20.dp)
+    Row(
+        modifier = Modifier
+            .playerGlass(shape, dimmed = false)
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Icon(
+            imageVector = when {
+                level < 0.34f -> Icons.Filled.BrightnessLow
+                level < 0.67f -> Icons.Filled.BrightnessMedium
+                else -> Icons.Filled.BrightnessHigh
+            },
+            contentDescription = null,
+            tint = PlayerChrome.Paper,
+            modifier = Modifier.size(18.dp),
+        )
+        val barWidth = 140.dp
+        Box(
+            modifier = Modifier
+                .width(barWidth)
+                .height(4.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(PlayerChrome.Faint),
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(barWidth * level.coerceIn(0f, 1f))
+                    .height(4.dp)
+                    .background(PlayerChrome.Paper),
+            )
+        }
+        Text(
+            text = "${(level * 100).roundToInt()}", // i18n-ignore: a percentage number
+            style = PlayerType.Time,
+            modifier = Modifier.width(26.dp),
+        )
+    }
+}
+
 @Composable
 private fun DismissHint(armed: Boolean, modifier: Modifier = Modifier) {
     val shape = RoundedCornerShape(20.dp)
@@ -587,17 +695,18 @@ private const val SkipFlashHoldMs = 700L
 
 private data class SkipFlash(val forward: Boolean, val seconds: Int, val nonce: Long)
 
-internal enum class VerticalDragMode { None, Volume, DismissCandidate }
+internal enum class VerticalDragMode { None, Brightness, Volume, DismissCandidate }
 
-/** Edge-zone width for the reserved left edge and right-edge volume drag. */
+/** Edge-zone width for left brightness and right volume drags. */
 private const val EdgeZoneWidthDp = 88
+private const val SideGestureZoneFraction = 0.28f
 
 internal fun verticalDragMode(
     startX: Float,
     width: Float,
     edgeZonePx: Float,
 ): VerticalDragMode = when {
-    startX < edgeZonePx -> VerticalDragMode.None
+    startX < edgeZonePx -> VerticalDragMode.Brightness
     startX > width - edgeZonePx -> VerticalDragMode.Volume
     else -> VerticalDragMode.DismissCandidate
 }
