@@ -7,7 +7,6 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
-import java.util.Base64
 
 /**
  * Lossy decoders for Xtream Codes JSON payloads.
@@ -154,11 +153,43 @@ object XtreamJsonParser {
         val trimmed = value.trim()
         if (trimmed.isEmpty()) return ""
         return runCatching {
-            val decoded = Base64.getDecoder().decode(trimmed)
+            val decoded = decodeBase64Bytes(trimmed) ?: return trimmed
             val text = String(decoded, Charsets.UTF_8)
             // Guard against valid base64 coincidences on plain ASCII words containing control chars.
             if (text.any { it.code < 0x20 && it != '\n' && it != '\r' && it != '\t' }) trimmed else text
         }.getOrDefault(trimmed)
+    }
+
+    /**
+     * API-24-safe RFC 4648 Base64 decoder (avoids `java.util.Base64`, which requires API 26).
+     * Returns null if [input] contains non-Base64 characters or invalid length.
+     */
+    private fun decodeBase64Bytes(input: String): ByteArray? {
+        val len = input.length
+        if (len == 0 || len % 4 == 1) return null
+        val out = ByteArray((len * 3) / 4 + 2)
+        var outIdx = 0
+        var acc = 0
+        var bits = 0
+        for (i in 0 until len) {
+            val c = input[i]
+            if (c == '=') break
+            val v = when (c) {
+                in 'A'..'Z' -> c.code - 'A'.code
+                in 'a'..'z' -> c.code - 'a'.code + 26
+                in '0'..'9' -> c.code - '0'.code + 52
+                '+', '-' -> 62
+                '/', '_' -> 63
+                else -> return null
+            }
+            acc = (acc shl 6) or v
+            bits += 6
+            if (bits >= 8) {
+                bits -= 8
+                out[outIdx++] = ((acc shr bits) and 0xFF).toByte()
+            }
+        }
+        return out.copyOf(outIdx)
     }
 
     private fun JsonObject.lossyString(key: String): String? {

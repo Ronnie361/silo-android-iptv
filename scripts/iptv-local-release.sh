@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # Fast local build & direct upload to the `iptv-latest` GitHub pre-release.
 # Usage:
-#   ./scripts/iptv-local-release.sh phone   # (~45s incremental build + upload phone APKs)
-#   ./scripts/iptv-local-release.sh tv      # (~45s incremental build + upload TV APKs)
-#   ./scripts/iptv-local-release.sh all     # (build + upload both Phone and TV APKs)
+#   ./scripts/iptv-local-release.sh phone            # (~45s debug build, low RAM)
+#   ./scripts/iptv-local-release.sh tv               # (~45s debug build, low RAM)
+#   ./scripts/iptv-local-release.sh all              # (debug build both Phone & TV)
+#   ./scripts/iptv-local-release.sh tv --release     # (R8-minified release APK; uses more RAM)
+#
+# Note: Pushing to `iptv` automatically triggers GitHub Actions to build full
+# R8-minified + Baseline Profile Release APKs in parallel (~6-8 min, 0 VPS RAM).
 #
 # Auth (never stored in the repo):
 #   Put a GitHub Fine-Grained PAT (Contents: Read & Write on Ronnie361/silo-android-iptv)
@@ -12,6 +16,7 @@
 set -euo pipefail
 
 TARGET="${1:-phone}"
+MODE="${2:-debug}"
 REPO="Ronnie361/silo-android-iptv"
 TAG="iptv-latest"
 TOKEN_FILE="${HOME}/.config/silo-iptv/gh_token"
@@ -31,42 +36,63 @@ export ANDROID_HOME="${ANDROID_HOME:-$HOME/Android/Sdk}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${REPO_ROOT}"
 
+IS_RELEASE=0
+if [ "${MODE}" = "--release" ] || [ "${MODE}" = "release" ]; then
+  IS_RELEASE=1
+fi
+
+VARIANT="debug"
+TASK_SUFFIX="Debug"
+EXTRA_GRADLE_ARGS=()
+JVM_XMX="1536m"
+BUILD_LABEL="debug"
+
+if [ "${IS_RELEASE}" -eq 1 ]; then
+  VARIANT="release"
+  TASK_SUFFIX="Release"
+  EXTRA_GRADLE_ARGS+=("-PallowDebugReleaseSigning=true")
+  JVM_XMX="2560m"
+  BUILD_LABEL="minified Release (R8 + Baseline Profile)"
+fi
+
 TASKS=()
 FILES=()
 
 case "${TARGET}" in
   phone)
-    TASKS+=(":androidApp:assembleDebug")
+    TASKS+=(":androidApp:assemble${TASK_SUFFIX}")
     FILES+=(
-      "androidApp/build/outputs/apk/debug/androidApp-arm64-v8a-debug.apk:silo-android-iptv-phone-arm64.apk"
-      "androidApp/build/outputs/apk/debug/androidApp-universal-debug.apk:silo-android-iptv-phone-universal.apk"
+      "androidApp/build/outputs/apk/${VARIANT}/androidApp-arm64-v8a-${VARIANT}.apk:silo-android-iptv-phone-arm64.apk"
+      "androidApp/build/outputs/apk/${VARIANT}/androidApp-universal-${VARIANT}.apk:silo-android-iptv-phone-universal.apk"
     )
     ;;
   tv)
-    TASKS+=(":androidTvApp:assembleDebug")
+    TASKS+=(":androidTvApp:assemble${TASK_SUFFIX}")
     FILES+=(
-      "androidTvApp/build/outputs/apk/debug/androidTvApp-arm64-v8a-debug.apk:silo-android-iptv-tv-arm64.apk"
-      "androidTvApp/build/outputs/apk/debug/androidTvApp-universal-debug.apk:silo-android-iptv-tv-universal.apk"
+      "androidTvApp/build/outputs/apk/${VARIANT}/androidTvApp-arm64-v8a-${VARIANT}.apk:silo-android-iptv-tv-arm64.apk"
+      "androidTvApp/build/outputs/apk/${VARIANT}/androidTvApp-armeabi-v7a-${VARIANT}.apk:silo-android-iptv-tv-armeabi-v7a.apk"
+      "androidTvApp/build/outputs/apk/${VARIANT}/androidTvApp-universal-${VARIANT}.apk:silo-android-iptv-tv-universal.apk"
     )
     ;;
   all)
-    TASKS+=(":androidApp:assembleDebug" ":androidTvApp:assembleDebug")
+    TASKS+=(":androidApp:assemble${TASK_SUFFIX}" ":androidTvApp:assemble${TASK_SUFFIX}")
     FILES+=(
-      "androidApp/build/outputs/apk/debug/androidApp-arm64-v8a-debug.apk:silo-android-iptv-phone-arm64.apk"
-      "androidApp/build/outputs/apk/debug/androidApp-universal-debug.apk:silo-android-iptv-phone-universal.apk"
-      "androidTvApp/build/outputs/apk/debug/androidTvApp-arm64-v8a-debug.apk:silo-android-iptv-tv-arm64.apk"
-      "androidTvApp/build/outputs/apk/debug/androidTvApp-universal-debug.apk:silo-android-iptv-tv-universal.apk"
+      "androidApp/build/outputs/apk/${VARIANT}/androidApp-arm64-v8a-${VARIANT}.apk:silo-android-iptv-phone-arm64.apk"
+      "androidApp/build/outputs/apk/${VARIANT}/androidApp-universal-${VARIANT}.apk:silo-android-iptv-phone-universal.apk"
+      "androidTvApp/build/outputs/apk/${VARIANT}/androidTvApp-arm64-v8a-${VARIANT}.apk:silo-android-iptv-tv-arm64.apk"
+      "androidTvApp/build/outputs/apk/${VARIANT}/androidTvApp-armeabi-v7a-${VARIANT}.apk:silo-android-iptv-tv-armeabi-v7a.apk"
+      "androidTvApp/build/outputs/apk/${VARIANT}/androidTvApp-universal-${VARIANT}.apk:silo-android-iptv-tv-universal.apk"
     )
     ;;
   *)
-    echo "Usage: $0 [phone|tv|all]" >&2
+    echo "Usage: $0 [phone|tv|all] [--release]" >&2
     exit 1
     ;;
 esac
 
-echo "==> Building ${TASKS[*]}..."
+echo "==> Building ${TASKS[*]} (${BUILD_LABEL})..."
 for task in "${TASKS[@]}"; do
-  ./gradlew "${task}" --no-daemon --max-workers=1 -Dorg.gradle.jvmargs="-Xmx1536m -Dfile.encoding=UTF-8"
+  ./gradlew "${task}" "${EXTRA_GRADLE_ARGS[@]}" --no-daemon --max-workers=1 -Dorg.gradle.jvmargs="-Xmx${JVM_XMX} -Dfile.encoding=UTF-8"
 done
 
 SHORT_SHA="$(git rev-parse --short=9 HEAD)"
@@ -80,7 +106,7 @@ if [ -z "${RELEASE_JSON}" ]; then
     -H "Authorization: Bearer ${TOKEN}" \
     -H "Accept: application/vnd.github+json" \
     "${API}/releases" \
-    -d "{\"tag_name\":\"${TAG}\",\"target_commitish\":\"iptv\",\"name\":\"Silo Android IPTV (Latest)\",\"body\":\"Latest IPTV build (${SHORT_SHA}).\",\"prerelease\":true}")"
+    -d "{\"tag_name\":\"${TAG}\",\"target_commitish\":\"iptv\",\"name\":\"Silo Android IPTV (Latest)\",\"body\":\"Latest ${BUILD_LABEL} IPTV build (${SHORT_SHA}).\",\"prerelease\":true}")"
 fi
 
 RELEASE_ID="$(printf '%s' "${RELEASE_JSON}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
@@ -90,7 +116,7 @@ curl -fsSL -X PATCH \
   -H "Authorization: Bearer ${TOKEN}" \
   -H "Accept: application/vnd.github+json" \
   "${API}/releases/${RELEASE_ID}" \
-  -d "{\"name\":\"Silo Android IPTV (Latest)\",\"body\":\"Latest IPTV build from branch \`iptv\` (\`${SHORT_SHA}\`).\"}" >/dev/null
+  -d "{\"name\":\"Silo Android IPTV (Latest)\",\"body\":\"Latest ${BUILD_LABEL} IPTV build from branch \`iptv\` (\`${SHORT_SHA}\`).\"}" >/dev/null
 
 # Upload each APK (replacing any existing asset of the same name)
 for entry in "${FILES[@]}"; do
