@@ -59,6 +59,7 @@ data class MpvTrackInfo(
     val selected: Boolean,
     val external: Boolean,
     val externalFilename: String? = null,
+    val demuxId: Int? = null,
     val isDefault: Boolean = false,
     val isForced: Boolean = false,
     val isHearingImpaired: Boolean = false,
@@ -191,7 +192,8 @@ class SiloMpvPlayer(
     private val mainLooper = Looper.getMainLooper()
     private val mainHandler = Handler(mainLooper)
     private val listeners = CopyOnWriteArraySet<Player.Listener>()
-    private val formatIdToMpvTrackId = ConcurrentHashMap<String, String>()
+    private val audioFormatIdToMpvId = ConcurrentHashMap<String, String>()
+    private val textFormatIdToMpvId = ConcurrentHashMap<String, String>()
     private val sidecarPathToConfig = ConcurrentHashMap<String, MediaItem.SubtitleConfiguration>()
     private val mpvQueue = MpvCallQueue()
     private val authRefreshExecutor = Executors.newSingleThreadExecutor { r ->
@@ -855,13 +857,15 @@ class SiloMpvPlayer(
         mpvQueue.post("refreshTracks") {
             val m = mpvRef.get() ?: return@post
             val parsed = readTracksFromMpv(m)
-            val (built, idMap) = buildMedia3TracksWithIdMap(parsed, sidecars, pathMapSnapshot)
+            val mapped = buildMedia3TracksWithMaps(parsed, sidecars, pathMapSnapshot)
             postMain {
                 if (expectedGeneration != activeLoadGeneration) return@postMain
-                formatIdToMpvTrackId.clear()
-                formatIdToMpvTrackId.putAll(idMap)
-                currentTracksValue = built
-                notifyListeners { it.onTracksChanged(built) }
+                audioFormatIdToMpvId.clear()
+                audioFormatIdToMpvId.putAll(mapped.audioIdMap)
+                textFormatIdToMpvId.clear()
+                textFormatIdToMpvId.putAll(mapped.textIdMap)
+                currentTracksValue = mapped.tracks
+                notifyListeners { it.onTracksChanged(mapped.tracks) }
             }
         }
     }
@@ -883,6 +887,7 @@ class SiloMpvPlayer(
                     selected = m.getPropertyBoolean("track-list/$i/selected") == true,
                     external = m.getPropertyBoolean("track-list/$i/external") == true,
                     externalFilename = m.getPropertyString("track-list/$i/external-filename")?.takeIf { it.isNotBlank() },
+                    demuxId = m.getPropertyInt("track-list/$i/demux-id")?.takeIf { it > 0 },
                     isDefault = m.getPropertyBoolean("track-list/$i/default") == true,
                     isForced = m.getPropertyBoolean("track-list/$i/forced") == true,
                     isHearingImpaired = m.getPropertyBoolean("track-list/$i/hearing-impaired") == true,
@@ -1069,7 +1074,8 @@ class SiloMpvPlayer(
         bufferedPositionMsValue = positionMsValue
         durationMsValue = item.mediaMetadata.durationMs?.takeIf { it > 0L } ?: C.TIME_UNSET
         currentTracksValue = Tracks.EMPTY
-        formatIdToMpvTrackId.clear()
+        audioFormatIdToMpvId.clear()
+        textFormatIdToMpvId.clear()
         isLoadingValue = true
         updatePlaybackState(Player.STATE_BUFFERING)
 
@@ -1443,7 +1449,8 @@ class SiloMpvPlayer(
         pausedForCacheValue = false
         videoSizeValue = VideoSize.UNKNOWN
         currentTracksValue = Tracks.EMPTY
-        formatIdToMpvTrackId.clear()
+        audioFormatIdToMpvId.clear()
+        textFormatIdToMpvId.clear()
         abandonAudioFocus()
         // Destroy the native MPV instance on stop so the next playback session gets a
         // 100% clean EGL/VO/decoder state (fixes 2nd-file Android EGL surface crashes
@@ -1465,7 +1472,8 @@ class SiloMpvPlayer(
         sidecarExecutor.shutdownNow()
         runCatching { sidecarCacheDir.listFiles()?.forEach { it.delete() } }
         sidecarPathToConfig.clear()
-        formatIdToMpvTrackId.clear()
+        audioFormatIdToMpvId.clear()
+        textFormatIdToMpvId.clear()
         mainHandler.removeCallbacksAndMessages(null)
         listeners.clear()
     }
@@ -1484,7 +1492,7 @@ class SiloMpvPlayer(
             val textOverride = parameters.overrides.values.firstOrNull { it.type == C.TRACK_TYPE_TEXT }
             textOverride?.let { ov ->
                 val fmtId = ov.mediaTrackGroup.getFormat(ov.trackIndices.firstOrNull() ?: 0).id
-                fmtId?.let { formatIdToMpvTrackId[it] } ?: extractMpvTrackId(fmtId)
+                fmtId?.let { textFormatIdToMpvId[it] } ?: extractMpvTrackId(fmtId)
             }
         }
 
@@ -1495,7 +1503,7 @@ class SiloMpvPlayer(
             val audioOverride = parameters.overrides.values.firstOrNull { it.type == C.TRACK_TYPE_AUDIO }
             audioOverride?.let { ov ->
                 val fmtId = ov.mediaTrackGroup.getFormat(ov.trackIndices.firstOrNull() ?: 0).id
-                fmtId?.let { formatIdToMpvTrackId[it] } ?: extractMpvTrackId(fmtId)
+                fmtId?.let { audioFormatIdToMpvId[it] } ?: extractMpvTrackId(fmtId)
             }
         }
 
@@ -1760,20 +1768,39 @@ class SiloMpvPlayer(
             return Triple(userAgent, referer, others.joinToString(","))
         }
 
+        internal data class MappedMpvTracks(
+            val tracks: Tracks,
+            val audioIdMap: Map<String, String>,
+            val textIdMap: Map<String, String>,
+        )
+
         internal fun buildMedia3TracksFromMpv(
             tracks: List<MpvTrackInfo>,
             sidecars: List<MediaItem.SubtitleConfiguration> = emptyList(),
             sidecarPathMap: Map<String, MediaItem.SubtitleConfiguration> = emptyMap(),
-        ): Tracks = buildMedia3TracksWithIdMap(tracks, sidecars, sidecarPathMap).first
+        ): Tracks = buildMedia3TracksWithMaps(tracks, sidecars, sidecarPathMap).tracks
 
         internal fun buildMedia3TracksWithIdMap(
             tracks: List<MpvTrackInfo>,
             sidecars: List<MediaItem.SubtitleConfiguration> = emptyList(),
             sidecarPathMap: Map<String, MediaItem.SubtitleConfiguration> = emptyMap(),
         ): Pair<Tracks, Map<String, String>> {
-            if (tracks.isEmpty()) return Tracks.EMPTY to emptyMap()
+            val mapped = buildMedia3TracksWithMaps(tracks, sidecars, sidecarPathMap)
+            val combined = linkedMapOf<String, String>()
+            combined.putAll(mapped.audioIdMap)
+            combined.putAll(mapped.textIdMap)
+            return mapped.tracks to combined
+        }
+
+        internal fun buildMedia3TracksWithMaps(
+            tracks: List<MpvTrackInfo>,
+            sidecars: List<MediaItem.SubtitleConfiguration> = emptyList(),
+            sidecarPathMap: Map<String, MediaItem.SubtitleConfiguration> = emptyMap(),
+        ): MappedMpvTracks {
+            if (tracks.isEmpty()) return MappedMpvTracks(Tracks.EMPTY, emptyMap(), emptyMap())
             val groups = mutableListOf<Tracks.Group>()
-            val idMap = linkedMapOf<String, String>()
+            val audioIdMap = linkedMapOf<String, String>()
+            val textIdMap = linkedMapOf<String, String>()
             var externalSubIdx = 0
             for (t in tracks) {
                 val (prefix, mimeType) = when (t.type) {
@@ -1792,8 +1819,18 @@ class SiloMpvPlayer(
                 } else {
                     null
                 }
-                val formatId = matchedSidecar?.id?.takeIf { it.isNotBlank() } ?: "mpv:$prefix:${t.id}"
-                idMap[formatId] = t.id.toString()
+                // Preserve exact container track ID (`demux-id`, matching Matroska TrackNumber /
+                // MP4 track_ID / Media3 Format.id) for embedded tracks so Silo's
+                // SubtitleIdentity.Embedded(containerTrackId=...) resolves and switches in-place.
+                val formatId = when {
+                    matchedSidecar?.id?.isNotBlank() == true -> matchedSidecar.id!!
+                    !t.external && t.demuxId != null && t.demuxId > 0 -> t.demuxId.toString()
+                    else -> "mpv:$prefix:${t.id}"
+                }
+                when (t.type) {
+                    "audio" -> audioIdMap[formatId] = t.id.toString()
+                    "sub" -> textIdMap[formatId] = t.id.toString()
+                }
 
                 var selectionFlags = matchedSidecar?.selectionFlags ?: 0
                 if (t.isForced) selectionFlags = selectionFlags or C.SELECTION_FLAG_FORCED
@@ -1830,7 +1867,7 @@ class SiloMpvPlayer(
                     ),
                 )
             }
-            return Tracks(groups) to idMap
+            return MappedMpvTracks(Tracks(groups), audioIdMap, textIdMap)
         }
 
         internal fun extractMpvTrackId(formatId: String?): String? {

@@ -169,4 +169,22 @@ class SiloMpvPlayerTest {
         assertEquals("srt", SiloMpvPlayer.subtitleExtensionFor(null, "https://silo.local/sub/3.srt?token=abc"))
         assertEquals("sup", SiloMpvPlayer.subtitleExtensionFor(MimeTypes.APPLICATION_PGS, "https://silo.local/sub/4"))
     }
+
+    @Test
+    fun `buildMedia3TracksWithMaps exposes container demuxId for embedded tracks and maps back to MPV sid and aid`() {
+        val parsed = listOf(
+            MpvTrackInfo(id = 1, type = "video", title = null, lang = null, codec = "hevc", selected = true, external = false, demuxId = 1),
+            MpvTrackInfo(id = 1, type = "audio", title = "English 5.1", lang = "eng", codec = "eac3", selected = true, external = false, demuxId = 2),
+            MpvTrackInfo(id = 1, type = "sub", title = "English", lang = "eng", codec = "subrip", selected = true, external = false, demuxId = 3),
+            MpvTrackInfo(id = 2, type = "sub", title = "Spanish", lang = "spa", codec = "subrip", selected = false, external = false, demuxId = 4),
+        )
+        val mapped = SiloMpvPlayer.buildMedia3TracksWithMaps(parsed)
+        assertEquals("1", mapped.tracks.groups[0].getTrackFormat(0).id)
+        assertEquals("2", mapped.tracks.groups[1].getTrackFormat(0).id)
+        assertEquals("3", mapped.tracks.groups[2].getTrackFormat(0).id)
+        assertEquals("4", mapped.tracks.groups[3].getTrackFormat(0).id)
+        assertEquals("1", mapped.audioIdMap["2"])
+        assertEquals("1", mapped.textIdMap["3"])
+        assertEquals("2", mapped.textIdMap["4"])
+    }
 }
