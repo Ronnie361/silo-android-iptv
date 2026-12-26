@@ -50,7 +50,15 @@ BUILD_LABEL="debug"
 if [ "${IS_RELEASE}" -eq 1 ]; then
   VARIANT="release"
   TASK_SUFFIX="Release"
-  EXTRA_GRADLE_ARGS+=("-PallowDebugReleaseSigning=true")
+  KEYSTORE_FILE="${HOME}/.config/silo-iptv/silo-iptv-release.jks"
+  KEYSTORE_PASS_FILE="${HOME}/.config/silo-iptv/keystore_password"
+  if [ -s "${KEYSTORE_FILE}" ] && [ -s "${KEYSTORE_PASS_FILE}" ]; then
+    export SILO_RELEASE_KEYSTORE="${KEYSTORE_FILE}"
+    export SILO_RELEASE_KEYSTORE_PASSWORD="$(tr -d '[:space:]' < "${KEYSTORE_PASS_FILE}")"
+    export SILO_RELEASE_KEY_ALIAS="silo-iptv"
+  else
+    EXTRA_GRADLE_ARGS+=("-PallowDebugReleaseSigning=true")
+  fi
   JVM_XMX="2560m"
   BUILD_LABEL="minified Release (R8 + Baseline Profile)"
 fi

@@ -1,12 +1,15 @@
 name: IPTV Release APKs (Minified)
 
 # Builds R8-minified, Baseline-Profile-optimized Phone and Android TV release APKs
-# (debug-signed via -PallowDebugReleaseSigning=true so they upgrade cleanly over
-# existing installs without needing a separate keystore) on every push to `iptv`,
-# and publishes them to the rolling `iptv-latest` GitHub pre-release.
+# on every push to `iptv` (or manual dispatch) and publishes them to the rolling
+# `iptv-latest` GitHub pre-release.
 #
-# Runs unit tests, Phone build, and Android TV build in parallel on GitHub's 16 GB
-# runners (~6-8 min wall-clock time).
+# Signing:
+#   Configure two GitHub Actions repository secrets so every build uses the exact
+#   same permanent signing key (enabling in-place updates with zero uninstalls):
+#     - SILO_RELEASE_KEYSTORE_B64       (base64 of ~/.config/silo-iptv/silo-iptv-release.jks)
+#     - SILO_RELEASE_KEYSTORE_PASSWORD  (contents of ~/.config/silo-iptv/keystore_password)
+#   If those secrets are absent, falls back to -PallowDebugReleaseSigning=true.
 
 on:
   push:
@@ -23,7 +26,7 @@ concurrency:
 
 jobs:
   test:
-    name: IPTV Unit Tests
+    name: IPTV & Player Unit Tests
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -43,17 +46,22 @@ jobs:
       - name: Accept Android SDK licenses
         run: (yes || true) | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
 
-      - name: Run IPTV unit tests
+      - name: Run IPTV & load-control unit tests
         run: |
-          for attempt in 1 2; do
+          for attempt in 1 2 3 4; do
             if ./gradlew \
               :shared:testDebugUnitTest --tests "org.siloserver.silo.iptv.*" \
-              :android-shared:testDebugUnitTest --tests "org.siloserver.silo.iptv.*" \
+              :android-shared:testDebugUnitTest \
+                --tests "org.siloserver.silo.iptv.*" \
+                --tests "org.siloserver.silo.common.player.SiloLoadControlTest" \
+                --tests "org.siloserver.silo.common.player.PlaybackBufferPolicyTest" \
               --max-workers=2; then
               exit 0
             fi
-            echo "Attempt ${attempt} failed (possible Maven Central 429), retrying in 15s..."
-            sleep 15
+            if [ "${attempt}" -lt 4 ]; then
+              echo "Attempt ${attempt} failed (possible Maven Central 429), retrying in 30s..."
+              sleep 30
+            fi
           done
           exit 1
 
@@ -78,11 +86,31 @@ jobs:
       - name: Accept Android SDK licenses
         run: (yes || true) | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
 
+      - name: Configure persistent release signing
+        env:
+          KEYSTORE_B64: ${{ secrets.SILO_RELEASE_KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.SILO_RELEASE_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -n "${KEYSTORE_B64}" ] && [ -n "${KEYSTORE_PASS}" ]; then
+            KEYSTORE_PATH="${RUNNER_TEMP}/silo-iptv-release.jks"
+            printf '%s' "${KEYSTORE_B64}" | tr -d '[:space:]' | base64 --decode > "${KEYSTORE_PATH}"
+            chmod 600 "${KEYSTORE_PATH}"
+            echo "SILO_RELEASE_KEYSTORE=${KEYSTORE_PATH}" >> "${GITHUB_ENV}"
+            echo "SILO_RELEASE_KEY_ALIAS=silo-iptv" >> "${GITHUB_ENV}"
+            echo "HAS_PERSISTENT_SIGNING=true" >> "${GITHUB_ENV}"
+          else
+            echo "HAS_PERSISTENT_SIGNING=false" >> "${GITHUB_ENV}"
+          fi
+
       - name: Assemble minified Phone release APKs
+        env:
+          SILO_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.SILO_RELEASE_KEYSTORE_PASSWORD }}
         run: |
           ./gradlew \
             -Dorg.gradle.jvmargs="-Xmx6g -Dfile.encoding=UTF-8" \
             -PallowDebugReleaseSigning=true \
+            -PsiloVersionCode="${{ github.run_number }}" \
+            -PsiloBuildNumber="$(( ${{ github.run_number }} % 999 + 1 ))" \
             :androidApp:assembleRelease \
             --max-workers=2
 
@@ -121,11 +149,31 @@ jobs:
       - name: Accept Android SDK licenses
         run: (yes || true) | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
 
+      - name: Configure persistent release signing
+        env:
+          KEYSTORE_B64: ${{ secrets.SILO_RELEASE_KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.SILO_RELEASE_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -n "${KEYSTORE_B64}" ] && [ -n "${KEYSTORE_PASS}" ]; then
+            KEYSTORE_PATH="${RUNNER_TEMP}/silo-iptv-release.jks"
+            printf '%s' "${KEYSTORE_B64}" | tr -d '[:space:]' | base64 --decode > "${KEYSTORE_PATH}"
+            chmod 600 "${KEYSTORE_PATH}"
+            echo "SILO_RELEASE_KEYSTORE=${KEYSTORE_PATH}" >> "${GITHUB_ENV}"
+            echo "SILO_RELEASE_KEY_ALIAS=silo-iptv" >> "${GITHUB_ENV}"
+            echo "HAS_PERSISTENT_SIGNING=true" >> "${GITHUB_ENV}"
+          else
+            echo "HAS_PERSISTENT_SIGNING=false" >> "${GITHUB_ENV}"
+          fi
+
       - name: Assemble minified Android TV release APKs
+        env:
+          SILO_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.SILO_RELEASE_KEYSTORE_PASSWORD }}
         run: |
           ./gradlew \
             -Dorg.gradle.jvmargs="-Xmx6g -Dfile.encoding=UTF-8" \
             -PallowDebugReleaseSigning=true \
+            -PsiloVersionCode="${{ github.run_number }}" \
+            -PsiloBuildNumber="$(( ${{ github.run_number }} % 999 + 1 ))" \
             :androidTvApp:assembleRelease \
             --max-workers=2
 
@@ -167,13 +215,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           COMMIT_SHA: ${{ github.sha }}
+          HAS_KEYSTORE: ${{ secrets.SILO_RELEASE_KEYSTORE_B64 != '' && secrets.SILO_RELEASE_KEYSTORE_PASSWORD != '' }}
         run: |
           ls -lh dist-apks/
           TAG="iptv-latest"
           SHORT_SHA="${COMMIT_SHA:0:9}"
+          if [ "${HAS_KEYSTORE}" = "true" ]; then
+            SIGNING_NOTE="Signed with your **persistent release key** (updates in place without uninstalling)."
+          else
+            SIGNING_NOTE="Signed with an ephemeral debug key (add \`SILO_RELEASE_KEYSTORE_B64\` & \`SILO_RELEASE_KEYSTORE_PASSWORD\` repo secrets for in-place updates)."
+          fi
+
           NOTES=$(cat <<EOF
-          Latest **minified Release (R8 + Baseline Profile)** IPTV build from branch \`iptv\` (\`${SHORT_SHA}\`).
-          Debug-signed so it installs directly over previous builds without uninstalling.
+          Latest **minified Release (R8 + Baseline Profile)** IPTV build from branch \`iptv\` (\`${SHORT_SHA}\`, build #${GITHUB_RUN_NUMBER}).
+          ${SIGNING_NOTE}
 
           ### Downloads
           - **Phone / Tablet (64-bit, recommended):** \`silo-android-iptv-phone-arm64.apk\`
