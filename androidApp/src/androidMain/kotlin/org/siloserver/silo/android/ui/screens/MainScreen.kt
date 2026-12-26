@@ -380,6 +380,9 @@ fun MainScreen(
         }
     }
 
+    var iptvFullScreenPlayer by remember { mutableStateOf(false) } // IPTV-HOOK: hide bottom bar during live playback
+    LaunchedEffect(currentTab) { if (currentTab != Tab.LiveTv) iptvFullScreenPlayer = false } // IPTV-HOOK
+
     // For You and Downloads scroll beneath the same floating header.
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val tabContentTop = statusBarTop + TabContentTop
@@ -537,6 +540,7 @@ fun MainScreen(
     }
     Scaffold(
         bottomBar = {
+            if (!(currentTab == Tab.LiveTv && iptvFullScreenPlayer)) { // IPTV-HOOK: hide bottom nav during live player
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 // Include the retry button in the measured bottom bar so it
                 // cannot cover a tab's first row or block the last item.
@@ -568,6 +572,7 @@ fun MainScreen(
                     tabs = visibleTabs,
                     accessory = bottomNavAccessory,
                 )
+            }
             }
         },
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -684,7 +689,9 @@ fun MainScreen(
                         )
                     }
                     Tab.LiveTv -> { // IPTV-HOOK: Live TV tab surface
-                        org.siloserver.silo.android.iptv.IptvPhoneRootScreen()
+                        org.siloserver.silo.android.iptv.IptvPhoneRootScreen(
+                            onFullScreenPlayerChanged = { full -> iptvFullScreenPlayer = full },
+                        )
                     }
                     Tab.ForYou -> CompositionLocalProvider(LocalTabHeaderScrim provides headerScrim) {
                         RecommendationsScreen(

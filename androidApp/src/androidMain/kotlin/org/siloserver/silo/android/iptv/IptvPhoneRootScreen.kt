@@ -3,6 +3,7 @@ package org.siloserver.silo.android.iptv
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -21,7 +22,9 @@ import org.siloserver.silo.iptv.viewmodel.IptvGuideViewModel
 private enum class IptvPhoneSurface { GUIDE, SEARCH, SETTINGS, PLAYER }
 
 @Composable
-fun IptvPhoneRootScreen() {
+fun IptvPhoneRootScreen(
+    onFullScreenPlayerChanged: (Boolean) -> Unit = {},
+) {
     val context = LocalContext.current
     val viewModel: IptvGuideViewModel = koinViewModel()
     val playerController: IptvPlayerController = koinInject()
@@ -31,6 +34,14 @@ fun IptvPhoneRootScreen() {
 
     LaunchedEffect(Unit) {
         IptvSyncWorker.schedule(context)
+    }
+
+    LaunchedEffect(surface) {
+        onFullScreenPlayerChanged(surface == IptvPhoneSurface.PLAYER)
+    }
+
+    DisposableEffect(Unit) {
+        onDispose { onFullScreenPlayerChanged(false) }
     }
 
     Box(modifier = Modifier.fillMaxSize()) {

@@ -2,8 +2,14 @@
 
 package org.siloserver.silo.android.iptv
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -59,6 +65,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -100,8 +107,18 @@ fun IptvPhonePlayerScreen(
         }
     }
 
-    DisposableEffect(Unit) {
-        onDispose { controller.stopAndRelease() }
+    val view = LocalView.current
+    DisposableEffect(view) {
+        val window = view.context.findActivityWindow()
+        val controllerCompat = window?.let { WindowCompat.getInsetsController(it, view) }
+        controllerCompat?.apply {
+            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            hide(WindowInsetsCompat.Type.systemBars())
+        }
+        onDispose {
+            controllerCompat?.show(WindowInsetsCompat.Type.systemBars())
+            controller.stopAndRelease()
+        }
     }
 
     BackHandler {
@@ -453,4 +470,10 @@ fun IptvPhonePlayerScreen(
             }
         }
     }
+}
+
+private tailrec fun Context.findActivityWindow(): android.view.Window? = when (this) {
+    is Activity -> window
+    is ContextWrapper -> baseContext.findActivityWindow()
+    else -> null
 }
