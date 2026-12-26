@@ -32,10 +32,12 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.AccessTime
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.FilterList
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Lock
@@ -67,8 +69,10 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -721,6 +725,12 @@ private fun IptvCategoriesSidebar(
     onEnterGrid: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
+    var groupFilterQuery by remember { mutableStateOf("") }
+    val filteredCategories = remember(categories, groupFilterQuery) {
+        val q = groupFilterQuery.trim()
+        if (q.isEmpty()) categories else categories.filter { it.name.contains(q, ignoreCase = true) }
+    }
+
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
             modifier = Modifier
@@ -730,17 +740,73 @@ private fun IptvCategoriesSidebar(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "CATEGORIES",
+                text = "GROUPS",
                 color = IptvDesignTokens.TextTertiary,
                 fontSize = 9.sp,
                 fontWeight = FontWeight.Bold,
                 letterSpacing = 1.2.sp,
             )
             Text(
-                text = "${categories.size} groups",
+                text = if (groupFilterQuery.isBlank()) "${categories.size} groups" else "${filteredCategories.size}/${categories.size}",
                 color = IptvDesignTokens.TextTertiary,
                 fontSize = 9.sp,
             )
+        }
+
+        // Dedicated IPTV Group Filter / Search input for Android TV
+        var filterFocused by remember { mutableStateOf(false) }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp, vertical = 2.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(if (filterFocused) IptvDesignTokens.Surface2 else IptvDesignTokens.Surface1)
+                .border(
+                    width = if (filterFocused) 1.dp else 0.5.dp,
+                    color = if (filterFocused) Color.White else IptvDesignTokens.BorderSubtle,
+                    shape = RoundedCornerShape(8.dp),
+                )
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Search,
+                contentDescription = "Search groups",
+                tint = if (filterFocused) Color.White else IptvDesignTokens.TextTertiary,
+                modifier = Modifier.size(13.dp),
+            )
+            Box(modifier = Modifier.weight(1f)) {
+                if (groupFilterQuery.isEmpty()) {
+                    Text(
+                        text = "Search groups…",
+                        color = IptvDesignTokens.TextTertiary,
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                    )
+                }
+                BasicTextField(
+                    value = groupFilterQuery,
+                    onValueChange = { groupFilterQuery = it },
+                    singleLine = true,
+                    textStyle = TextStyle(color = Color.White, fontSize = 11.sp),
+                    cursorBrush = SolidColor(Color.White),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onFocusChanged { filterFocused = it.isFocused },
+                )
+            }
+            if (groupFilterQuery.isNotEmpty()) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Clear group search",
+                    tint = Color.White,
+                    modifier = Modifier
+                        .size(14.dp)
+                        .focusable()
+                        .clickable { groupFilterQuery = "" },
+                )
+            }
         }
         Spacer(Modifier.height(4.dp))
 
@@ -751,7 +817,7 @@ private fun IptvCategoriesSidebar(
             verticalArrangement = Arrangement.spacedBy(3.dp),
             contentPadding = PaddingValues(bottom = 24.dp),
         ) {
-            itemsIndexed(categories, key = { _, c -> c.id }) { idx, cat ->
+            itemsIndexed(filteredCategories, key = { _, c -> c.id }) { idx, cat ->
                 val isSelected = cat.id == selectedCategoryId
                 var isFocused by remember { mutableStateOf(false) }
                 val bg = when {

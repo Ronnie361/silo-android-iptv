@@ -60,6 +60,7 @@ import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
@@ -356,29 +357,45 @@ fun IptvPhonePlayerScreen(
             }
         }
 
-        // Buffering / Error overlay
-        if (state.phase == IptvPlaybackPhase.CONNECTING ||
+        val isBufferingPhase = state.phase == IptvPlaybackPhase.CONNECTING ||
             state.phase == IptvPlaybackPhase.BUFFERING ||
-            state.phase == IptvPlaybackPhase.RECONNECTING ||
-            state.phase == IptvPlaybackPhase.ERROR
-        ) {
+            state.phase == IptvPlaybackPhase.RECONNECTING
+        val isErrorPhase = state.phase == IptvPlaybackPhase.ERROR
+        val overlayShowing = controlsVisible && activeSheet == PhonePlayerSheet.NONE
+        val phaseMessage = when (state.phase) {
+            IptvPlaybackPhase.CONNECTING -> "Tuning ${state.channel?.name ?: "channel"}…"
+            IptvPlaybackPhase.BUFFERING -> "Buffering…"
+            IptvPlaybackPhase.RECONNECTING -> state.errorMessage ?: "Reconnecting…"
+            IptvPlaybackPhase.ERROR -> state.errorMessage ?: "Playback error"
+            else -> ""
+        }
+
+        // Standalone Buffering / Error overlay — hidden when controls are visible during
+        // buffering so it NEVER overlaps the center play/pause transport row.
+        if (isErrorPhase || (isBufferingPhase && !overlayShowing)) {
             Column(
                 modifier = Modifier
                     .align(Alignment.Center)
                     .clip(RoundedCornerShape(14.dp))
                     .background(IptvDesignTokens.HudPanelBg)
+                    .border(0.5.dp, IptvDesignTokens.BorderSubtle, RoundedCornerShape(14.dp))
                     .padding(horizontal = 20.dp, vertical = 14.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                val msg = when (state.phase) {
-                    IptvPlaybackPhase.CONNECTING -> "Tuning ${state.channel?.name ?: "channel"}…"
-                    IptvPlaybackPhase.BUFFERING -> "Buffering…"
-                    IptvPlaybackPhase.RECONNECTING -> state.errorMessage ?: "Reconnecting…"
-                    IptvPlaybackPhase.ERROR -> state.errorMessage ?: "Playback error"
-                    else -> ""
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    if (isBufferingPhase) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.2.dp,
+                            color = Color.White,
+                        )
+                    }
+                    Text(phaseMessage, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                 }
-                Text(msg, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                if (state.phase == IptvPlaybackPhase.ERROR) {
+                if (isErrorPhase) {
                     Spacer(Modifier.height(10.dp))
                     Button(onClick = { controller.retryNow() }) {
                         Text("Retry")
@@ -389,7 +406,7 @@ fun IptvPhonePlayerScreen(
 
         // Touch controls overlay
         AnimatedVisibility(
-            visible = controlsVisible && activeSheet == PhonePlayerSheet.NONE,
+            visible = overlayShowing,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.fillMaxSize(),
@@ -446,43 +463,74 @@ fun IptvPhonePlayerScreen(
                     }
                 }
 
-                // Center Transport & Channel Zapping
-                Row(
-                    modifier = Modifier.align(Alignment.Center),
-                    horizontalArrangement = Arrangement.spacedBy(18.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    IconButton(onClick = { controller.zapPrevious(); lastTapMs = System.currentTimeMillis() }) {
-                        Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Previous channel", tint = Color.White, modifier = Modifier.size(30.dp))
-                    }
-                    IconButton(onClick = { controller.seekRelative(-10_000L); lastTapMs = System.currentTimeMillis() }) {
-                        Icon(Icons.Rounded.Replay10, contentDescription = "Rewind 10s", tint = Color.White, modifier = Modifier.size(32.dp))
-                    }
-                    Box(
-                        modifier = Modifier
-                            .size(54.dp)
-                            .clip(CircleShape)
-                            .background(Color.White)
-                            .clickable { controller.togglePlayPause(); lastTapMs = System.currentTimeMillis() },
-                        contentAlignment = Alignment.Center,
+                // Center Transport & Channel Zapping (hidden on Error so Error/Retry card owns center)
+                if (!isErrorPhase) {
+                    Column(
+                        modifier = Modifier.align(Alignment.Center),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Icon(
-                            imageVector = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                            contentDescription = "Play/Pause",
-                            tint = IptvDesignTokens.FocusFg,
-                            modifier = Modifier.size(30.dp),
-                        )
-                    }
-                    val forwardEnabled = !state.isLiveMode || !state.isAtLiveEdge
-                    IconButton(
-                        enabled = forwardEnabled,
-                        onClick = { controller.seekRelative(30_000L); lastTapMs = System.currentTimeMillis() },
-                        modifier = Modifier.alpha(if (forwardEnabled) 1f else 0.35f),
-                    ) {
-                        Icon(Icons.Rounded.Forward30, contentDescription = "Forward 30s", tint = Color.White, modifier = Modifier.size(32.dp))
-                    }
-                    IconButton(onClick = { controller.zapNext(); lastTapMs = System.currentTimeMillis() }) {
-                        Icon(Icons.Rounded.KeyboardArrowUp, contentDescription = "Next channel", tint = Color.White, modifier = Modifier.size(30.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(18.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            IconButton(onClick = { controller.zapPrevious(); lastTapMs = System.currentTimeMillis() }) {
+                                Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Previous channel", tint = Color.White, modifier = Modifier.size(30.dp))
+                            }
+                            IconButton(onClick = { controller.seekRelative(-10_000L); lastTapMs = System.currentTimeMillis() }) {
+                                Icon(Icons.Rounded.Replay10, contentDescription = "Rewind 10s", tint = Color.White, modifier = Modifier.size(32.dp))
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(54.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.White)
+                                    .clickable { controller.togglePlayPause(); lastTapMs = System.currentTimeMillis() },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (isBufferingPhase) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(26.dp),
+                                        strokeWidth = 2.6.dp,
+                                        color = IptvDesignTokens.FocusFg,
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                        contentDescription = "Play/Pause",
+                                        tint = IptvDesignTokens.FocusFg,
+                                        modifier = Modifier.size(30.dp),
+                                    )
+                                }
+                            }
+                            val forwardEnabled = !state.isLiveMode || !state.isAtLiveEdge
+                            IconButton(
+                                enabled = forwardEnabled,
+                                onClick = { controller.seekRelative(30_000L); lastTapMs = System.currentTimeMillis() },
+                                modifier = Modifier.alpha(if (forwardEnabled) 1f else 0.35f),
+                            ) {
+                                Icon(Icons.Rounded.Forward30, contentDescription = "Forward 30s", tint = Color.White, modifier = Modifier.size(32.dp))
+                            }
+                            IconButton(onClick = { controller.zapNext(); lastTapMs = System.currentTimeMillis() }) {
+                                Icon(Icons.Rounded.KeyboardArrowUp, contentDescription = "Next channel", tint = Color.White, modifier = Modifier.size(30.dp))
+                            }
+                        }
+                        if (isBufferingPhase) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(IptvDesignTokens.HudPanelBg)
+                                    .border(0.5.dp, IptvDesignTokens.BorderSubtle, CircleShape)
+                                    .padding(horizontal = 14.dp, vertical = 5.dp),
+                            ) {
+                                Text(
+                                    text = phaseMessage,
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                        }
                     }
                 }
 

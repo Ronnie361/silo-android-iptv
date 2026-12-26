@@ -127,4 +127,46 @@ class SiloMpvPlayerTest {
         queue.post("after-close") { log.add("after-close") }
         assertEquals(listOf("first", "second", "third", "closed"), log)
     }
+
+    @Test
+    fun `buildMedia3TracksWithIdMap matches sidecars by externalFilename and preserves forced and SDH flags`() {
+        val subA = MediaItem.SubtitleConfiguration.Builder(Uri.EMPTY)
+            .setId("silo-sub:a")
+            .setLabel("English (Forced)")
+            .setLanguage("en")
+            .setMimeType(MimeTypes.TEXT_SSA)
+            .setSelectionFlags(C.SELECTION_FLAG_FORCED)
+            .build()
+        val subB = MediaItem.SubtitleConfiguration.Builder(Uri.EMPTY)
+            .setId("silo-sub:b")
+            .setLabel("Spanish")
+            .setLanguage("es")
+            .setMimeType(MimeTypes.APPLICATION_SUBRIP)
+            .build()
+        val pathMap = mapOf(
+            "/cache/sub_a.ass" to subA,
+            "/cache/sub_b.srt" to subB,
+        )
+        // MPV loaded subB before subA (out-of-order async completion) + an embedded SDH track
+        val parsed = listOf(
+            MpvTrackInfo(id = 1, type = "sub", title = "English SDH", lang = "eng", codec = "srt", selected = false, external = false, isHearingImpaired = true),
+            MpvTrackInfo(id = 2, type = "sub", title = "b", lang = "es", codec = "subrip", selected = false, external = true, externalFilename = "/cache/sub_b.srt"),
+            MpvTrackInfo(id = 3, type = "sub", title = "a", lang = "en", codec = "ass", selected = true, external = true, externalFilename = "/cache/sub_a.ass"),
+        )
+        val (tracks, idMap) = SiloMpvPlayer.buildMedia3TracksWithIdMap(parsed, listOf(subA, subB), pathMap)
+        assertEquals(C.ROLE_FLAG_CAPTION, tracks.groups[0].getTrackFormat(0).roleFlags and C.ROLE_FLAG_CAPTION)
+        assertEquals("silo-sub:b", tracks.groups[1].getTrackFormat(0).id)
+        assertEquals("2", idMap["silo-sub:b"])
+        assertEquals("silo-sub:a", tracks.groups[2].getTrackFormat(0).id)
+        assertEquals(C.SELECTION_FLAG_FORCED, tracks.groups[2].getTrackFormat(0).selectionFlags and C.SELECTION_FLAG_FORCED)
+        assertEquals("3", idMap["silo-sub:a"])
+    }
+
+    @Test
+    fun `subtitleExtensionFor resolves extensions by mimeType and path`() {
+        assertEquals("ass", SiloMpvPlayer.subtitleExtensionFor(MimeTypes.TEXT_SSA, "https://silo.local/sub/1"))
+        assertEquals("vtt", SiloMpvPlayer.subtitleExtensionFor(MimeTypes.TEXT_VTT, "https://silo.local/sub/2"))
+        assertEquals("srt", SiloMpvPlayer.subtitleExtensionFor(null, "https://silo.local/sub/3.srt?token=abc"))
+        assertEquals("sup", SiloMpvPlayer.subtitleExtensionFor(MimeTypes.APPLICATION_PGS, "https://silo.local/sub/4"))
+    }
 }

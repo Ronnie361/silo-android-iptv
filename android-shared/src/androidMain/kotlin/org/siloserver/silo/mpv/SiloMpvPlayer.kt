@@ -35,6 +35,9 @@ import androidx.media3.common.util.Size
 import androidx.media3.common.util.UnstableApi
 import dev.jdtech.mpv.MPVLib
 import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.ExecutorService
@@ -44,6 +47,8 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import java.util.zip.GZIPInputStream
+import kotlin.math.abs
 
 data class MpvTrackInfo(
     val id: Int,
@@ -53,6 +58,10 @@ data class MpvTrackInfo(
     val codec: String?,
     val selected: Boolean,
     val external: Boolean,
+    val externalFilename: String? = null,
+    val isDefault: Boolean = false,
+    val isForced: Boolean = false,
+    val isHearingImpaired: Boolean = false,
     val audioChannels: Int = Format.NO_VALUE,
     val sampleRate: Int = Format.NO_VALUE,
     val width: Int = Format.NO_VALUE,
@@ -183,10 +192,15 @@ class SiloMpvPlayer(
     private val mainHandler = Handler(mainLooper)
     private val listeners = CopyOnWriteArraySet<Player.Listener>()
     private val formatIdToMpvTrackId = ConcurrentHashMap<String, String>()
+    private val sidecarPathToConfig = ConcurrentHashMap<String, MediaItem.SubtitleConfiguration>()
     private val mpvQueue = MpvCallQueue()
     private val authRefreshExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "silo-mpv-auth").apply { isDaemon = true }
     }
+    private val sidecarExecutor = Executors.newFixedThreadPool(2) { r ->
+        Thread(r, "silo-mpv-subs").apply { isDaemon = true }
+    }
+    private val sidecarCacheDir = File(appContext.cacheDir, "mpv-subs")
     private val released = AtomicBoolean(false)
     private val mpvRef = AtomicReference<MPVLib?>(null)
 
@@ -201,8 +215,11 @@ class SiloMpvPlayer(
     private var pendingStartPositionMs: Long = C.TIME_UNSET
     private var isPrepared: Boolean = false
     private var needsLoad: Boolean = false
-    private var sidecarsMountedForItem: Boolean = false
     private var activeLoadGeneration: Long = 0L
+    private var fileLoadedForGen: Long = -1L
+    private var pendingSidecarFetchesForGen: Int = 0
+    private val mountedSidecarUris = mutableSetOf<String>()
+    private val queuedSidecarsForMount = mutableListOf<Pair<MediaItem.SubtitleConfiguration, String>>()
     private var authRecoveryAttemptsForItem: Int = 0
 
     @Volatile private var playbackStateValue: Int = Player.STATE_IDLE
@@ -601,15 +618,20 @@ class SiloMpvPlayer(
             if (gen != activeLoadGeneration || mpvRef.get() == null) return@postMain
             when (eventId) {
                 MPVLib.MpvEvent.MPV_EVENT_START_FILE -> {
-                    sidecarsMountedForItem = false
                     playerErrorValue = null
                     isLoadingValue = true
                     updatePlaybackState(Player.STATE_BUFFERING)
                     notifyListeners { it.onIsLoadingChanged(true) }
                 }
                 MPVLib.MpvEvent.MPV_EVENT_FILE_LOADED -> {
-                    mountPendingSidecarSubtitles()
-                    refreshTracksAsync(gen)
+                    fileLoadedForGen = gen
+                    if (C.TRACK_TYPE_TEXT in trackSelectionParamsValue.disabledTrackTypes) {
+                        mpvQueue.post("sid=no") { mpvRef.get()?.setPropertyString("sid", "no") }
+                    }
+                    flushReadySidecarsOnMain(gen)
+                    if (pendingSidecarFetchesForGen == 0) {
+                        refreshTracksAsync(gen)
+                    }
                     isLoadingValue = false
                     updatePlaybackState(Player.STATE_READY)
                     notifyListeners {
@@ -794,7 +816,11 @@ class SiloMpvPlayer(
         when (property) {
             "aid", "sid" -> {
                 val gen = activeLoadGeneration
-                postMain { refreshTracksAsync(gen) }
+                postMain {
+                    if (gen == activeLoadGeneration && fileLoadedForGen == gen && pendingSidecarFetchesForGen == 0) {
+                        refreshTracksAsync(gen)
+                    }
+                }
             }
         }
     }
@@ -825,10 +851,11 @@ class SiloMpvPlayer(
 
     private fun refreshTracksAsync(expectedGeneration: Long) {
         val sidecars = mediaItems.getOrNull(currentItemIndex)?.localConfiguration?.subtitleConfigurations.orEmpty()
+        val pathMapSnapshot = HashMap(sidecarPathToConfig)
         mpvQueue.post("refreshTracks") {
             val m = mpvRef.get() ?: return@post
             val parsed = readTracksFromMpv(m)
-            val (built, idMap) = buildMedia3TracksWithIdMap(parsed, sidecars)
+            val (built, idMap) = buildMedia3TracksWithIdMap(parsed, sidecars, pathMapSnapshot)
             postMain {
                 if (expectedGeneration != activeLoadGeneration) return@postMain
                 formatIdToMpvTrackId.clear()
@@ -855,6 +882,10 @@ class SiloMpvPlayer(
                     codec = m.getPropertyString("track-list/$i/codec")?.takeIf { it.isNotBlank() },
                     selected = m.getPropertyBoolean("track-list/$i/selected") == true,
                     external = m.getPropertyBoolean("track-list/$i/external") == true,
+                    externalFilename = m.getPropertyString("track-list/$i/external-filename")?.takeIf { it.isNotBlank() },
+                    isDefault = m.getPropertyBoolean("track-list/$i/default") == true,
+                    isForced = m.getPropertyBoolean("track-list/$i/forced") == true,
+                    isHearingImpaired = m.getPropertyBoolean("track-list/$i/hearing-impaired") == true,
                     audioChannels = m.getPropertyInt("track-list/$i/demux-channel-count") ?: Format.NO_VALUE,
                     sampleRate = m.getPropertyInt("track-list/$i/demux-samplerate") ?: Format.NO_VALUE,
                     width = m.getPropertyInt("track-list/$i/demux-w") ?: Format.NO_VALUE,
@@ -866,26 +897,148 @@ class SiloMpvPlayer(
         return result
     }
 
-    private fun mountPendingSidecarSubtitles() {
-        if (sidecarsMountedForItem) return
-        val item = mediaItems.getOrNull(currentItemIndex) ?: return
-        val subs = item.localConfiguration?.subtitleConfigurations.orEmpty()
-        if (subs.isEmpty()) return
-        sidecarsMountedForItem = true
-        val commands = subs.mapNotNull { sub ->
+    /**
+     * Pre-fetches sidecar subtitles asynchronously on [sidecarExecutor] with Silo auth headers
+     * into local cache files so `mpvQueue` is NEVER blocked waiting on slow server subtitle
+     * extraction, and sidecars are already on disk when `MPV_EVENT_FILE_LOADED` fires.
+     */
+    private fun startSidecarFetchesOnMain(
+        gen: Long,
+        subs: List<MediaItem.SubtitleConfiguration>,
+    ) {
+        val toFetch = subs.filter { sub ->
+            val u = sub.uri.toString()
+            u.isNotBlank() && u !in mountedSidecarUris
+        }
+        if (toFetch.isEmpty()) {
+            if (fileLoadedForGen == gen && pendingSidecarFetchesForGen == 0) {
+                refreshTracksAsync(gen)
+            }
+            return
+        }
+
+        pendingSidecarFetchesForGen += toFetch.size
+        toFetch.forEachIndexed { idx, sub ->
             val uriStr = sub.uri.toString()
-            if (uriStr.isBlank()) return@mapNotNull null
+            mountedSidecarUris.add(uriStr)
+            sidecarExecutor.execute {
+                val localPath = resolveSidecarToLocalPath(sub, gen, idx)
+                postMain {
+                    if (gen != activeLoadGeneration) {
+                        if (localPath != null && localPath.startsWith(sidecarCacheDir.absolutePath)) {
+                            runCatching { File(localPath).delete() }
+                        }
+                        return@postMain
+                    }
+                    pendingSidecarFetchesForGen = (pendingSidecarFetchesForGen - 1).coerceAtLeast(0)
+                    if (localPath != null) {
+                        sidecarPathToConfig[localPath] = sub
+                        sidecarPathToConfig[uriStr] = sub
+                        queuedSidecarsForMount.add(sub to localPath)
+                    } else {
+                        mountedSidecarUris.remove(uriStr)
+                    }
+                    if (fileLoadedForGen == gen) {
+                        flushReadySidecarsOnMain(gen)
+                        if (pendingSidecarFetchesForGen == 0) {
+                            refreshTracksAsync(gen)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun flushReadySidecarsOnMain(gen: Long) {
+        if (queuedSidecarsForMount.isEmpty()) return
+        val batch = queuedSidecarsForMount.toList()
+        queuedSidecarsForMount.clear()
+        val commands = batch.map { (sub, path) ->
             val title = sub.label.orEmpty()
             val lang = sub.language.orEmpty()
             val mode = if (sub.selectionFlags and C.SELECTION_FLAG_DEFAULT != 0) "select" else "auto"
-            arrayOf("sub-add", uriStr, mode, title, lang)
+            arrayOf("sub-add", path, mode, title, lang)
         }
-        if (commands.isNotEmpty()) {
-            mpvQueue.post("sub-add") {
-                val m = mpvRef.get() ?: return@post
-                for (cmd in commands) {
-                    m.command(cmd)
+        mpvQueue.post("sub-add") {
+            val m = mpvRef.get() ?: return@post
+            if (gen != activeLoadGeneration) return@post
+            for (cmd in commands) {
+                m.command(cmd)
+            }
+        }
+    }
+
+    private fun resolveSidecarToLocalPath(
+        sub: MediaItem.SubtitleConfiguration,
+        gen: Long,
+        index: Int,
+    ): String? {
+        val uri = sub.uri
+        val scheme = uri.scheme?.lowercase()
+        if (scheme == "file") {
+            return uri.path?.takeIf { File(it).isFile }
+        }
+        if (scheme != "http" && scheme != "https") {
+            return uri.toString().takeIf { it.isNotBlank() }
+        }
+        val ext = subtitleExtensionFor(sub.mimeType, uri.toString())
+        runCatching { if (!sidecarCacheDir.exists()) sidecarCacheDir.mkdirs() }
+        val outFile = File(sidecarCacheDir, "sub_${gen}_${index}_${System.nanoTime()}.$ext")
+
+        for (attempt in 0..1) {
+            if (released.get() || gen != activeLoadGeneration) return null
+            var conn: HttpURLConnection? = null
+            try {
+                val headers = runCatching { httpHeadersResolver(uri) }.getOrDefault(emptyMap())
+                conn = (URL(uri.toString()).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = true
+                    connectTimeout = SIDECAR_CONNECT_TIMEOUT_MS
+                    readTimeout = SIDECAR_READ_TIMEOUT_MS
+                    setRequestProperty("Accept-Encoding", "gzip")
+                    for ((k, v) in headers) {
+                        setRequestProperty(k, v)
+                    }
                 }
+                val code = conn.responseCode
+                if (code in 200..299) {
+                    val raw = conn.inputStream
+                    val stream = if (conn.contentEncoding.equals("gzip", ignoreCase = true)) {
+                        GZIPInputStream(raw)
+                    } else {
+                        raw
+                    }
+                    stream.use { input ->
+                        FileOutputStream(outFile).use { output ->
+                            input.copyTo(output, bufferSize = 16 * 1024)
+                        }
+                    }
+                    if (outFile.length() > 0L) {
+                        return outFile.absolutePath
+                    }
+                    runCatching { outFile.delete() }
+                    Log.w(TAG, "Empty sidecar subtitle response from ${uri.host} (attempt ${attempt + 1})")
+                } else {
+                    Log.w(TAG, "Sidecar subtitle HTTP $code from ${uri.host} (attempt ${attempt + 1})")
+                    if ((code == 401 || code == 403) && attempt == 0) {
+                        runCatching { onAuthRefreshNeeded?.invoke() }
+                    } else if (code in 400..499 && code != 408 && code != 429) {
+                        return null
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Sidecar subtitle fetch failed (attempt ${attempt + 1}): ${e.message}")
+                runCatching { outFile.delete() }
+            } finally {
+                conn?.disconnect()
+            }
+        }
+        return null
+    }
+
+    private fun clearSidecarCacheAsync() {
+        sidecarExecutor.execute {
+            runCatching {
+                sidecarCacheDir.listFiles()?.forEach { it.delete() }
             }
         }
     }
@@ -900,10 +1053,16 @@ class SiloMpvPlayer(
 
         needsLoad = false
         activeLoadGeneration++
+        val loadGen = activeLoadGeneration
+        fileLoadedForGen = -1L
+        pendingSidecarFetchesForGen = 0
+        mountedSidecarUris.clear()
+        queuedSidecarsForMount.clear()
+        sidecarPathToConfig.clear()
         if (!isRecoveryReload) {
             authRecoveryAttemptsForItem = 0
+            clearSidecarCacheAsync()
         }
-        sidecarsMountedForItem = false
         pausedForCacheValue = false
         playerErrorValue = null
         positionMsValue = startPositionMs.coerceAtLeast(0L)
@@ -918,6 +1077,12 @@ class SiloMpvPlayer(
         val speedNow = playbackParamsValue.speed.toDouble()
         val volPct = (volumeValue.coerceIn(0f, 1f) * 100.0)
         mpvPausedValue = !playNow
+
+        // Kick off sidecar subtitle pre-fetch IMMEDIATELY in parallel with video loadfile!
+        val sidecars = item.localConfiguration?.subtitleConfigurations.orEmpty()
+        if (sidecars.isNotEmpty()) {
+            startSidecarFetchesOnMain(loadGen, sidecars)
+        }
 
         mpvQueue.post("loadfile") {
             val headers = runCatching { httpHeadersResolver(uri) }.getOrDefault(emptyMap())
@@ -1052,12 +1217,47 @@ class SiloMpvPlayer(
         startIndex: Int,
         startPositionMs: Long,
     ) {
+        val prevItem = this.mediaItems.getOrNull(currentItemIndex)
+        val prevCount = this.mediaItems.size
+        val nextItem = mediaItems.getOrNull(startIndex.coerceIn(0, (mediaItems.size - 1).coerceAtLeast(0)))
+
+        // Seamless in-place sidecar subtitle refresh: when Silo calls refreshMountedVideoMedia
+        // on the EXACT same playing video URI solely to attach new sidecar subtitles, add them
+        // via `sub-add` without reloading/rebuffering the video stream!
+        val prevUri = prevItem?.localConfiguration?.uri
+        val nextUri = nextItem?.localConfiguration?.uri
+        val prevSubUris = prevItem?.localConfiguration?.subtitleConfigurations?.map { it.uri.toString() }.orEmpty()
+        val nextSubs = nextItem?.localConfiguration?.subtitleConfigurations.orEmpty()
+        val nextSubUris = nextSubs.map { it.uri.toString() }
+        val isInPlaceSidecarRefresh = isPrepared &&
+            mpvRef.get() != null &&
+            prevCount == 1 &&
+            mediaItems.size == 1 &&
+            prevUri != null &&
+            prevUri == nextUri &&
+            (playbackStateValue == Player.STATE_READY || playbackStateValue == Player.STATE_BUFFERING) &&
+            (startPositionMs == C.TIME_UNSET || abs(startPositionMs - positionMsValue) <= 5_000L) &&
+            nextSubUris != prevSubUris
+
         this.mediaItems.clear()
         this.mediaItems.addAll(mediaItems)
         currentItemIndex = startIndex.coerceIn(0, (mediaItems.size - 1).coerceAtLeast(0))
+        playerErrorValue = null
+
+        if (isInPlaceSidecarRefresh && nextItem != null) {
+            pendingStartPositionMs = C.TIME_UNSET
+            needsLoad = false
+            notifyListeners {
+                it.onTimelineChanged(currentTimeline, Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED)
+                it.onMediaItemTransition(nextItem, Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED)
+                it.onMediaMetadataChanged(nextItem.mediaMetadata)
+            }
+            startSidecarFetchesOnMain(activeLoadGeneration, nextSubs)
+            return
+        }
+
         pendingStartPositionMs = startPositionMs
         needsLoad = this.mediaItems.isNotEmpty()
-        playerErrorValue = null
         notifyListeners {
             it.onTimelineChanged(currentTimeline, Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED)
         }
@@ -1232,6 +1432,11 @@ class SiloMpvPlayer(
 
     override fun stop() {
         activeLoadGeneration++
+        fileLoadedForGen = -1L
+        pendingSidecarFetchesForGen = 0
+        mountedSidecarUris.clear()
+        queuedSidecarsForMount.clear()
+        sidecarPathToConfig.clear()
         isPrepared = false
         needsLoad = false
         isLoadingValue = false
@@ -1257,6 +1462,9 @@ class SiloMpvPlayer(
         attachedSurface = null
         mpvQueue.close { destroyMpvOnQueue() }
         authRefreshExecutor.shutdownNow()
+        sidecarExecutor.shutdownNow()
+        runCatching { sidecarCacheDir.listFiles()?.forEach { it.delete() } }
+        sidecarPathToConfig.clear()
         formatIdToMpvTrackId.clear()
         mainHandler.removeCallbacksAndMessages(null)
         listeners.clear()
@@ -1487,6 +1695,28 @@ class SiloMpvPlayer(
     companion object {
         private const val TAG = "SiloMpvPlayer"
         private const val SURFACE_DETACH_TIMEOUT_MS = 2_000L
+        private const val SIDECAR_CONNECT_TIMEOUT_MS = 15_000
+        private const val SIDECAR_READ_TIMEOUT_MS = 30_000
+
+        internal fun subtitleExtensionFor(mimeType: String?, uriStr: String): String {
+            when (mimeType?.lowercase()) {
+                MimeTypes.TEXT_SSA -> return "ass"
+                MimeTypes.TEXT_VTT -> return "vtt"
+                MimeTypes.APPLICATION_SUBRIP -> return "srt"
+                MimeTypes.APPLICATION_PGS -> return "sup"
+                MimeTypes.APPLICATION_VOBSUB -> return "sub"
+                MimeTypes.APPLICATION_TTML -> return "ttml"
+            }
+            val cleanPath = uriStr.substringBefore('?').substringBefore('#').lowercase()
+            return when {
+                cleanPath.endsWith(".ass") -> "ass"
+                cleanPath.endsWith(".ssa") -> "ssa"
+                cleanPath.endsWith(".vtt") || cleanPath.endsWith(".webvtt") -> "vtt"
+                cleanPath.endsWith(".sup") -> "sup"
+                cleanPath.endsWith(".sub") -> "sub"
+                else -> "srt"
+            }
+        }
 
         /** `dev.jdtech.mpv:libmpv` targets Android 8.0+ (API 26); fall back to ExoPlayer on API 24-25. */
         fun isSupportedOnDevice(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
@@ -1533,11 +1763,13 @@ class SiloMpvPlayer(
         internal fun buildMedia3TracksFromMpv(
             tracks: List<MpvTrackInfo>,
             sidecars: List<MediaItem.SubtitleConfiguration> = emptyList(),
-        ): Tracks = buildMedia3TracksWithIdMap(tracks, sidecars).first
+            sidecarPathMap: Map<String, MediaItem.SubtitleConfiguration> = emptyMap(),
+        ): Tracks = buildMedia3TracksWithIdMap(tracks, sidecars, sidecarPathMap).first
 
         internal fun buildMedia3TracksWithIdMap(
             tracks: List<MpvTrackInfo>,
             sidecars: List<MediaItem.SubtitleConfiguration> = emptyList(),
+            sidecarPathMap: Map<String, MediaItem.SubtitleConfiguration> = emptyMap(),
         ): Pair<Tracks, Map<String, String>> {
             if (tracks.isEmpty()) return Tracks.EMPTY to emptyMap()
             val groups = mutableListOf<Tracks.Group>()
@@ -1551,12 +1783,23 @@ class SiloMpvPlayer(
                     else -> continue
                 }
                 val matchedSidecar = if (t.type == "sub" && t.external) {
-                    sidecars.getOrNull(externalSubIdx++)
+                    val byPath = t.externalFilename?.let { fn ->
+                        sidecarPathMap[fn] ?: sidecars.firstOrNull { it.uri?.toString() == fn }
+                    }
+                    (byPath ?: sidecars.getOrNull(externalSubIdx)).also {
+                        externalSubIdx++
+                    }
                 } else {
                     null
                 }
                 val formatId = matchedSidecar?.id?.takeIf { it.isNotBlank() } ?: "mpv:$prefix:${t.id}"
                 idMap[formatId] = t.id.toString()
+
+                var selectionFlags = matchedSidecar?.selectionFlags ?: 0
+                if (t.isForced) selectionFlags = selectionFlags or C.SELECTION_FLAG_FORCED
+                if (t.isDefault) selectionFlags = selectionFlags or C.SELECTION_FLAG_DEFAULT
+                var roleFlags = matchedSidecar?.roleFlags ?: 0
+                if (t.isHearingImpaired) roleFlags = roleFlags or C.ROLE_FLAG_CAPTION
 
                 val fmt = Format.Builder()
                     .setId(formatId)
@@ -1564,6 +1807,8 @@ class SiloMpvPlayer(
                     .setCodecs(t.codec)
                     .setLabel(matchedSidecar?.label ?: t.title ?: t.lang)
                     .setLanguage(matchedSidecar?.language ?: t.lang)
+                    .setSelectionFlags(selectionFlags)
+                    .setRoleFlags(roleFlags)
                     .apply {
                         if (t.type == "audio") {
                             if (t.audioChannels > 0) setChannelCount(t.audioChannels)

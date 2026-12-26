@@ -30,7 +30,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.CalendarViewWeek
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
@@ -38,11 +42,17 @@ import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material.icons.rounded.ViewList
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -77,6 +87,7 @@ import org.siloserver.silo.iptv.viewmodel.IptvSidebarCategory
  * Touch-optimized Phone / Tablet Live TV Guide sharing `silo-apple`'s visual language.
  * Downsamples logos via [IptvChannelLogoTile] and loads EPG lazily around the visible viewport.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun IptvPhoneGuideScreen(
     state: IptvGuideUiState,
@@ -97,7 +108,21 @@ fun IptvPhoneGuideScreen(
     onOpenSettings: () -> Unit,
 ) {
     var showTimelineGrid by remember { mutableStateOf(false) }
+    var showGroupPicker by remember { mutableStateOf(false) }
+    var focusGroupSearch by remember { mutableStateOf(false) }
     var pendingLockedCategory by remember { mutableStateOf<IptvSidebarCategory?>(null) }
+
+    val selectedCategory = remember(state.sidebarCategories, state.selectedCategoryId) {
+        state.sidebarCategories.firstOrNull { it.id == state.selectedCategoryId }
+            ?: state.sidebarCategories.firstOrNull()
+    }
+    val categoryStripState = rememberLazyListState()
+    LaunchedEffect(state.selectedCategoryId, state.sidebarCategories) {
+        val idx = state.sidebarCategories.indexOfFirst { it.id == state.selectedCategoryId }
+        if (idx >= 0) {
+            runCatching { categoryStripState.animateScrollToItem(idx) }
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -127,7 +152,7 @@ fun IptvPhoneGuideScreen(
             )
             Spacer(Modifier.weight(1f))
             IconButton(onClick = onOpenSearch) {
-                Icon(Icons.Rounded.Search, contentDescription = "Search Live TV", tint = Color.White)
+                Icon(Icons.Rounded.Search, contentDescription = "Search channels & programs", tint = Color.White)
             }
             IconButton(onClick = { showTimelineGrid = !showTimelineGrid }) {
                 Icon(
@@ -141,8 +166,107 @@ fun IptvPhoneGuideScreen(
             }
         }
 
-        // Category chip strip
+        // IPTV Group Dropdown Bar + dedicated Group Search trigger
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(IptvDesignTokens.Surface2)
+                    .border(0.75.dp, IptvDesignTokens.BorderSubtle, RoundedCornerShape(12.dp))
+                    .clickable {
+                        focusGroupSearch = false
+                        showGroupPicker = true
+                    }
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                val activeCat = selectedCategory
+                when {
+                    activeCat?.isSpecialFavorites == true ->
+                        Icon(Icons.Rounded.Star, contentDescription = null, tint = IptvDesignTokens.WarningYellow, modifier = Modifier.size(16.dp))
+                    activeCat?.isLocked == true ->
+                        Icon(Icons.Rounded.Lock, contentDescription = null, tint = IptvDesignTokens.TextSecondary, modifier = Modifier.size(15.dp))
+                    else ->
+                        Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = IptvDesignTokens.TextSecondary, modifier = Modifier.size(16.dp))
+                }
+                Text(
+                    text = activeCat?.name ?: "All Groups",
+                    color = Color.White,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (activeCat != null) {
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(IptvDesignTokens.SurfaceChip)
+                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            text = "${activeCat.count}",
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+                Icon(
+                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                    contentDescription = "Choose IPTV group",
+                    tint = Color.White,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+
+            // Dedicated "Search Groups" button right beside the dropdown
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(IptvDesignTokens.Surface1)
+                    .border(0.75.dp, IptvDesignTokens.BorderSubtle, RoundedCornerShape(12.dp))
+                    .clickable {
+                        focusGroupSearch = true
+                        showGroupPicker = true
+                    }
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Search,
+                        contentDescription = "Search groups",
+                        tint = Color.White,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = "Groups (${state.sidebarCategories.size})",
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(8.dp))
+
+        // Quick-scroll category chip strip (auto-syncs with dropdown selection)
         LazyRow(
+            state = categoryStripState,
             contentPadding = PaddingValues(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.fillMaxWidth(),
@@ -277,6 +401,155 @@ fun IptvPhoneGuideScreen(
                 onToggleFavorite = onToggleFavorite,
                 modifier = Modifier.weight(1f),
             )
+        }
+    }
+
+    if (showGroupPicker) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val searchFocusRequester = remember { FocusRequester() }
+        var groupQuery by remember { mutableStateOf("") }
+        LaunchedEffect(focusGroupSearch) {
+            if (focusGroupSearch) {
+                runCatching { searchFocusRequester.requestFocus() }
+            }
+        }
+        val filteredGroups = remember(state.sidebarCategories, groupQuery) {
+            val q = groupQuery.trim()
+            if (q.isEmpty()) {
+                state.sidebarCategories
+            } else {
+                state.sidebarCategories.filter { it.name.contains(q, ignoreCase = true) }
+            }
+        }
+        ModalBottomSheet(
+            onDismissRequest = { showGroupPicker = false },
+            sheetState = sheetState,
+            containerColor = Color(0xFF14161D),
+            contentColor = Color.White,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .fillMaxHeight(0.82f)
+                    .padding(horizontal = 16.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "IPTV Groups",
+                        color = Color.White,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = "${filteredGroups.size} of ${state.sidebarCategories.size}",
+                        color = IptvDesignTokens.TextTertiary,
+                        fontSize = 12.sp,
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = groupQuery,
+                    onValueChange = { groupQuery = it },
+                    placeholder = { Text("Search IPTV groups…", color = IptvDesignTokens.TextTertiary) },
+                    leadingIcon = {
+                        Icon(Icons.Rounded.Search, contentDescription = null, tint = IptvDesignTokens.TextSecondary)
+                    },
+                    trailingIcon = {
+                        if (groupQuery.isNotEmpty()) {
+                            IconButton(onClick = { groupQuery = "" }) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Clear search", tint = IptvDesignTokens.TextSecondary)
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = Color.White,
+                        unfocusedTextColor = Color.White,
+                        focusedBorderColor = Color.White.copy(alpha = 0.5f),
+                        unfocusedBorderColor = IptvDesignTokens.BorderSubtle,
+                        cursorColor = Color.White,
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(searchFocusRequester),
+                )
+                Spacer(Modifier.height(10.dp))
+                if (filteredGroups.isEmpty()) {
+                    Box(
+                        modifier = Modifier.fillMaxWidth().weight(1f),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "No groups matching \"$groupQuery\"",
+                            color = IptvDesignTokens.TextTertiary,
+                            fontSize = 14.sp,
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxWidth().weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        contentPadding = PaddingValues(bottom = 24.dp),
+                    ) {
+                        items(filteredGroups, key = { it.id }, contentType = { "group_picker_row" }) { cat ->
+                            val isSelected = cat.id == state.selectedCategoryId
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (isSelected) IptvDesignTokens.Surface2 else Color.Transparent)
+                                    .clickable {
+                                        showGroupPicker = false
+                                        if (cat.isLocked) {
+                                            pendingLockedCategory = cat
+                                        } else {
+                                            onSelectCategory(cat.id)
+                                        }
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                when {
+                                    cat.isSpecialFavorites ->
+                                        Icon(Icons.Rounded.Star, contentDescription = null, tint = IptvDesignTokens.WarningYellow, modifier = Modifier.size(18.dp))
+                                    cat.isLocked ->
+                                        Icon(Icons.Rounded.Lock, contentDescription = null, tint = IptvDesignTokens.TextTertiary, modifier = Modifier.size(16.dp))
+                                    else ->
+                                        Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = IptvDesignTokens.TextSecondary, modifier = Modifier.size(18.dp))
+                                }
+                                Text(
+                                    text = cat.name,
+                                    color = Color.White,
+                                    fontSize = 14.sp,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    text = cat.count.toString(),
+                                    color = IptvDesignTokens.TextTertiary,
+                                    fontSize = 12.sp,
+                                )
+                                if (isSelected) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = "Selected",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
