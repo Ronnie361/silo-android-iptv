@@ -182,6 +182,7 @@ class SiloMpvPlayer(
     private val settingsProvider: () -> MpvSettings,
     private val httpHeadersResolver: (Uri) -> Map<String, String> = { emptyMap() },
     private val onAuthRefreshNeeded: (() -> Boolean)? = null,
+    private val sidecarFetcher: ((Uri) -> ByteArray?)? = null,
     private val isLiveOptimized: Boolean = false,
     private val handleAudioFocus: Boolean = true,
     private val seekBackIncrementMs: Long = 10_000L,
@@ -887,7 +888,8 @@ class SiloMpvPlayer(
                     selected = m.getPropertyBoolean("track-list/$i/selected") == true,
                     external = m.getPropertyBoolean("track-list/$i/external") == true,
                     externalFilename = m.getPropertyString("track-list/$i/external-filename")?.takeIf { it.isNotBlank() },
-                    demuxId = m.getPropertyInt("track-list/$i/demux-id")?.takeIf { it > 0 },
+                    // mpv exposes the container track ID (Matroska TrackNumber / MP4 track_ID / TS PID) as `src-id`.
+                    demuxId = m.getPropertyInt("track-list/$i/src-id")?.takeIf { it > 0 },
                     isDefault = m.getPropertyBoolean("track-list/$i/default") == true,
                     isForced = m.getPropertyBoolean("track-list/$i/forced") == true,
                     isHearingImpaired = m.getPropertyBoolean("track-list/$i/hearing-impaired") == true,
@@ -989,6 +991,18 @@ class SiloMpvPlayer(
         val ext = subtitleExtensionFor(sub.mimeType, uri.toString())
         runCatching { if (!sidecarCacheDir.exists()) sidecarCacheDir.mkdirs() }
         val outFile = File(sidecarCacheDir, "sub_${gen}_${index}_${System.nanoTime()}.$ext")
+
+        // Prefer Silo's own authenticated OkHttp/DataSource fetcher when provided (handles
+        // custom TLS, local routes, auth refresh, and cold server extraction timeouts).
+        sidecarFetcher?.let { fetcher ->
+            val bytes = runCatching { fetcher(uri) }.getOrNull()
+            if (bytes != null && bytes.isNotEmpty()) {
+                return runCatching {
+                    outFile.writeBytes(bytes)
+                    outFile.absolutePath
+                }.getOrNull()
+            }
+        }
 
         for (attempt in 0..1) {
             if (released.get() || gen != activeLoadGeneration) return null

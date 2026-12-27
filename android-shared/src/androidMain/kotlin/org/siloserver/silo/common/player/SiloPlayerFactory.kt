@@ -641,11 +641,31 @@ class SiloPlayerFactory(
                     }
                 }.getOrDefault(false)
             },
+            sidecarFetcher = ::fetchSidecarBytesForMpv,
             isLiveOptimized = false,
             handleAudioFocus = true,
             seekBackIncrementMs = 10_000L,
             seekForwardIncrementMs = 30_000L,
         )
+
+    private fun fetchSidecarBytesForMpv(uri: android.net.Uri): ByteArray? {
+        val dataSource = sidecarDataSourceFactory.createDataSource()
+        return try {
+            dataSource.open(androidx.media3.datasource.DataSpec(uri))
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            while (true) {
+                val read = dataSource.read(buf, 0, buf.size)
+                if (read == C.RESULT_END_OF_INPUT || read < 0) break
+                if (read > 0) out.write(buf, 0, read)
+            }
+            out.toByteArray().takeIf { it.isNotEmpty() }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { dataSource.close() }
+        }
+    }
 
     private fun resolveHttpHeadersForMpv(uri: android.net.Uri): Map<String, String> {
         val scheme = uri.scheme?.lowercase()
