@@ -24,13 +24,17 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Backspace
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
@@ -64,8 +68,16 @@ fun IptvTvSearchScreen(
     onBack: () -> Unit,
 ) {
     var numericMode by remember { mutableStateOf(false) }
+    val firstKeyFocusRequester = remember { FocusRequester() }
 
     BackHandler(onBack = onBack)
+
+    LaunchedEffect(Unit) {
+        repeat(5) {
+            withFrameNanos { }
+            if (runCatching { firstKeyFocusRequester.requestFocus() }.isSuccess) return@LaunchedEffect
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -112,6 +124,7 @@ fun IptvTvSearchScreen(
                         .height(28.dp)
                         .clip(RoundedCornerShape(6.dp))
                         .background(if (focused) IptvDesignTokens.FocusBg else IptvDesignTokens.Surface1)
+                        .then(if (key == "a" || (numericMode && key == "0")) Modifier.focusRequester(firstKeyFocusRequester) else Modifier)
                         .onFocusChanged { focused = it.isFocused }
                         .focusable()
                         .clickable {

@@ -34,6 +34,7 @@ import org.siloserver.silo.mpv.MpvDeinterlaceMode
 import org.siloserver.silo.mpv.MpvHwDecMode
 import org.siloserver.silo.mpv.MpvSettings
 import org.siloserver.silo.mpv.MpvSettingsStore
+import org.siloserver.silo.mpv.MpvVideoOutput
 
 private val BackBufferPresetsMb = listOf(32, 64, 128, 256)
 
@@ -76,6 +77,17 @@ internal fun MpvPlayerEngineSection() {
             onCheckedChange = { enabled -> scope.launch { store.setIptvUseMpv(enabled) } },
         )
         SettingsDropdownRow(
+            label = "MPV Video Output",
+            value = settings.videoOutput.label,
+            options = MpvVideoOutput.entries.map { it.label },
+            onOptionSelected = { label ->
+                MpvVideoOutput.entries.firstOrNull { it.label == label }?.let { vo ->
+                    scope.launch { store.setVideoOutput(vo) }
+                }
+            },
+            description = "Auto is best for most devices; try GPU Compat or MediaCodec Direct for green screens",
+        )
+        SettingsDropdownRow(
             label = "MPV Hardware Decoding",
             value = settings.hwdecMode.label,
             options = MpvHwDecMode.entries.map { it.label },
@@ -84,7 +96,7 @@ internal fun MpvPlayerEngineSection() {
                     scope.launch { store.setHwdecMode(mode) }
                 }
             },
-            description = "Auto (Safe) is best for most devices; Hardware Direct is fastest for 4K",
+            description = "Auto (Safe) uses copy-back on phones and zero-copy MediaCodec on Android TV",
         )
         SettingsDropdownRow(
             label = "MPV Deinterlacing",

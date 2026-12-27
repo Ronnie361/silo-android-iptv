@@ -42,6 +42,7 @@ import org.siloserver.silo.mpv.MpvDeinterlaceMode
 import org.siloserver.silo.mpv.MpvHwDecMode
 import org.siloserver.silo.mpv.MpvSettings
 import org.siloserver.silo.mpv.MpvSettingsStore
+import org.siloserver.silo.mpv.MpvVideoOutput
 
 private val TvBackBufferChoicesMb = listOf(16, 32, 64, 128, 256)
 
@@ -79,6 +80,16 @@ internal fun TvMpvPlayerEngineGroup() {
             caption = "Helpful for interlaced, non-standard TS, or quirky live channels",
         )
         SettingsValueRow(
+            label = "MPV Video Output",
+            value = settings.videoOutput.label,
+            onClick = {
+                val all = MpvVideoOutput.entries
+                val next = all[(all.indexOf(settings.videoOutput) + 1) % all.size]
+                scope.launch { store.setVideoOutput(next) }
+            },
+            caption = "Auto uses TV-safe GPU Compat; try MediaCodec Direct if any green screen occurs",
+        )
+        SettingsValueRow(
             label = "MPV Hardware Decoding",
             value = settings.hwdecMode.label,
             onClick = {
@@ -86,7 +97,7 @@ internal fun TvMpvPlayerEngineGroup() {
                 val next = all[(all.indexOf(settings.hwdecMode) + 1) % all.size]
                 scope.launch { store.setHwdecMode(next) }
             },
-            caption = "Press Select to cycle: Auto (Safe) / Hardware Direct / Software",
+            caption = "Auto (Safe) uses zero-copy MediaCodec on Android TV; Software (CPU) as fallback",
         )
         SettingsValueRow(
             label = "MPV Deinterlacing",

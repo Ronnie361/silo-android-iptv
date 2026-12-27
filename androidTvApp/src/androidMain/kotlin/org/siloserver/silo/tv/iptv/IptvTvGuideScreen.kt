@@ -27,13 +27,16 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Backspace
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.AccessTime
@@ -50,29 +53,31 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -123,6 +128,9 @@ fun IptvTvGuideScreen(
     programsFlow: StateFlow<Map<String, List<IptvProgram>>>,
     bannerFlow: StateFlow<String?>,
     contentTopInset: Dp,
+    focusRequest: Int = 0,
+    onInitialContentFocus: () -> Unit = {},
+    onContentUpFallbackChanged: ((((Boolean) -> Boolean)?) -> Unit)? = null,
     onSelectCategory: (String) -> Unit,
     onUnlockCategory: (String, String, (Boolean) -> Unit) -> Unit,
     onSetMode: (IptvGuideMode) -> Unit,
@@ -141,12 +149,28 @@ fun IptvTvGuideScreen(
 ) {
     val scope = rememberCoroutineScope()
     val horizontalScroll = rememberScrollState()
+    val sidebarListState = rememberLazyListState()
+    val epgListState = rememberLazyListState()
     val density = LocalDensity.current
 
     val mode by modeFlow.collectAsState()
-    val sidebarFocusRequester = remember { FocusRequester() }
-    val gridFirstFocusRequester = remember { FocusRequester() }
+    val heroPrimaryFocusRequester = remember { FocusRequester() }
+    val toolbarFocusRequester = remember { FocusRequester() }
+    val sidebarSelectedFocusRequester = remember { FocusRequester() }
+    val gridTargetFocusRequester = remember { FocusRequester() }
     var pendingPinCategory by remember { mutableStateOf<IptvSidebarCategory?>(null) }
+    var showGroupSearchDialog by remember { mutableStateOf(false) }
+    var groupFilterQuery by remember { mutableStateOf("") }
+    var focusTransitionNonce by remember { mutableIntStateOf(0) }
+    var lastFocusedChannelIndex by remember(state.selectedCategoryId) { mutableIntStateOf(0) }
+
+    val filteredCategories = remember(state.sidebarCategories, groupFilterQuery) {
+        val q = groupFilterQuery.trim()
+        if (q.isEmpty()) state.sidebarCategories else state.sidebarCategories.filter { it.name.contains(q, ignoreCase = true) }
+    }
+    val selectedCategoryIndex = remember(filteredCategories, state.selectedCategoryId) {
+        filteredCategories.indexOfFirst { it.id == state.selectedCategoryId }.coerceAtLeast(0)
+    }
 
     val isSidebarMode = mode == IptvGuideMode.SIDEBAR
     val shiftPx = with(density) { (IptvDesignTokens.Tv.SidebarWidth + 14.dp).toPx() }
@@ -156,10 +180,56 @@ fun IptvTvGuideScreen(
         label = "epgTranslationX",
     )
     val epgAlpha by animateFloatAsState(
-        targetValue = if (isSidebarMode) 0.52f else 1f,
+        targetValue = if (isSidebarMode) 0.48f else 1f,
         animationSpec = IptvDesignTokens.easeTween(320),
         label = "epgOpacity",
     )
+
+    suspend fun requestFocusWithFrames(requester: FocusRequester, attempts: Int = 6): Boolean {
+        repeat(attempts) {
+            if (runCatching { requester.requestFocus() }.isSuccess) return true
+            withFrameNanos { }
+        }
+        return false
+    }
+
+    // Register shell Up fallback so any unhandled Up inside Live TV returns cleanly to the top bar
+    DisposableEffect(onContentUpFallbackChanged, onRequestTopMenuFocus) {
+        onContentUpFallbackChanged?.invoke {
+            onRequestTopMenuFocus()
+            true
+        }
+        onDispose { onContentUpFallbackChanged?.invoke(null) }
+    }
+
+    // Frame-safe focus handoff on tab entry, shell focusRequest, mode transitions, and dialog close
+    LaunchedEffect(focusRequest, mode, focusTransitionNonce, pendingPinCategory == null, !showGroupSearchDialog, state.sidebarCategories.isNotEmpty()) {
+        if (pendingPinCategory != null || showGroupSearchDialog) return@LaunchedEffect
+        withFrameNanos { }
+        if (mode == IptvGuideMode.SIDEBAR) {
+            if (filteredCategories.isNotEmpty()) {
+                val targetIdx = selectedCategoryIndex.coerceIn(0, filteredCategories.lastIndex)
+                runCatching { sidebarListState.scrollToItem(targetIdx) }
+                withFrameNanos { }
+                if (requestFocusWithFrames(sidebarSelectedFocusRequester)) {
+                    onInitialContentFocus()
+                }
+            } else if (requestFocusWithFrames(heroPrimaryFocusRequester)) {
+                onInitialContentFocus()
+            }
+        } else {
+            if (state.visibleChannels.isNotEmpty()) {
+                val targetRow = lastFocusedChannelIndex.coerceIn(0, state.visibleChannels.lastIndex)
+                runCatching { epgListState.scrollToItem(targetRow) }
+                withFrameNanos { }
+                if (requestFocusWithFrames(gridTargetFocusRequester)) {
+                    onInitialContentFocus()
+                }
+            } else if (requestFocusWithFrames(toolbarFocusRequester)) {
+                onInitialContentFocus()
+            }
+        }
+    }
 
     // Scroll timeline to current time on open or day switch
     LaunchedEffect(state.dayOffset, state.windowStartMs) {
@@ -172,9 +242,9 @@ fun IptvTvGuideScreen(
         }
     }
 
-    BackHandler(enabled = !isSidebarMode && pendingPinCategory == null) {
+    BackHandler(enabled = !isSidebarMode && pendingPinCategory == null && !showGroupSearchDialog) {
         onSetMode(IptvGuideMode.SIDEBAR)
-        runCatching { sidebarFocusRequester.requestFocus() }
+        focusTransitionNonce++
     }
 
     Box(
@@ -196,12 +266,16 @@ fun IptvTvGuideScreen(
                 nowFlow = nowFlow,
                 catchUpEnabled = state.settings.catchUpEnabled,
                 showChannelLogos = state.settings.showChannelLogos,
+                primaryFocusRequester = heroPrimaryFocusRequester,
                 onWatchLive = onWatchLive,
                 onStartOver = onStartOver,
                 onToggleFavorite = onToggleFavorite,
                 onToggleReminder = onToggleReminder,
                 onOpenSettings = onOpenSettings,
                 onMoveUpToTopMenu = onRequestTopMenuFocus,
+                onMoveDownToLowerPane = {
+                    focusTransitionNonce++
+                },
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = IptvDesignTokens.Tv.PageMargin),
@@ -219,6 +293,7 @@ fun IptvTvGuideScreen(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(horizontal = IptvDesignTokens.Tv.PageMargin)
+                        .focusProperties { canFocus = !isSidebarMode }
                         .graphicsLayer {
                             translationX = epgTranslationX
                             alpha = epgAlpha
@@ -228,9 +303,20 @@ fun IptvTvGuideScreen(
                         state = state,
                         nowFlow = nowFlow,
                         showCategoryBackPill = !isSidebarMode,
+                        firstFocusRequester = toolbarFocusRequester,
+                        onMoveUpToHero = {
+                            if (runCatching { heroPrimaryFocusRequester.requestFocus() }.isFailure) {
+                                onRequestTopMenuFocus()
+                            }
+                        },
+                        onMoveDownToGrid = {
+                            if (state.visibleChannels.isNotEmpty()) {
+                                focusTransitionNonce++
+                            }
+                        },
                         onBackToCategories = {
                             onSetMode(IptvGuideMode.SIDEBAR)
-                            runCatching { sidebarFocusRequester.requestFocus() }
+                            focusTransitionNonce++
                         },
                         onOpenSearch = onOpenSearch,
                         onCycleFilter = onCycleFilter,
@@ -252,15 +338,25 @@ fun IptvTvGuideScreen(
                         state = state,
                         programsFlow = programsFlow,
                         nowFlow = nowFlow,
+                        listState = epgListState,
                         horizontalScroll = horizontalScroll,
-                        firstItemFocusRequester = gridFirstFocusRequester,
+                        targetFocusIndex = lastFocusedChannelIndex.coerceIn(0, (state.visibleChannels.size - 1).coerceAtLeast(0)),
+                        targetItemFocusRequester = gridTargetFocusRequester,
                         onVisibleRangeChanged = onVisibleRangeChanged,
-                        onFocusEnteredGrid = {
+                        onFocusEnteredGrid = { rowIdx ->
+                            lastFocusedChannelIndex = rowIdx
                             if (modeFlow.value == IptvGuideMode.SIDEBAR) onSetMode(IptvGuideMode.GRID)
+                        },
+                        onUpFromFirstRow = {
+                            if (runCatching { toolbarFocusRequester.requestFocus() }.isFailure) {
+                                if (runCatching { heroPrimaryFocusRequester.requestFocus() }.isFailure) {
+                                    onRequestTopMenuFocus()
+                                }
+                            }
                         },
                         onLeftFromFirstColumn = {
                             onSetMode(IptvGuideMode.SIDEBAR)
-                            runCatching { sidebarFocusRequester.requestFocus() }
+                            focusTransitionNonce++
                         },
                         onHeroFocus = onHeroFocus,
                         onWatchLive = onWatchLive,
@@ -283,9 +379,20 @@ fun IptvTvGuideScreen(
                         .fillMaxHeight(),
                 ) {
                     IptvCategoriesSidebar(
-                        categories = state.sidebarCategories,
+                        categories = filteredCategories,
+                        totalCategoryCount = state.sidebarCategories.size,
                         selectedCategoryId = state.selectedCategoryId,
-                        firstFocusRequester = sidebarFocusRequester,
+                        selectedIndex = selectedCategoryIndex,
+                        activeFilterQuery = groupFilterQuery,
+                        listState = sidebarListState,
+                        selectedFocusRequester = sidebarSelectedFocusRequester,
+                        onOpenGroupSearch = { showGroupSearchDialog = true },
+                        onClearGroupFilter = { groupFilterQuery = "" },
+                        onMoveUpToHero = {
+                            if (runCatching { heroPrimaryFocusRequester.requestFocus() }.isFailure) {
+                                onRequestTopMenuFocus()
+                            }
+                        },
                         onSelectCategory = { cat ->
                             if (cat.isLocked) {
                                 pendingPinCategory = cat
@@ -294,8 +401,10 @@ fun IptvTvGuideScreen(
                             }
                         },
                         onEnterGrid = {
-                            onSetMode(IptvGuideMode.GRID)
-                            runCatching { gridFirstFocusRequester.requestFocus() }
+                            if (state.visibleChannels.isNotEmpty()) {
+                                onSetMode(IptvGuideMode.GRID)
+                                focusTransitionNonce++
+                            }
                         },
                         onOpenSettings = onOpenSettings,
                     )
@@ -310,13 +419,43 @@ fun IptvTvGuideScreen(
             modifier = Modifier.align(Alignment.BottomCenter),
         )
 
+        if (showGroupSearchDialog) {
+            IptvTvGroupSearchDialog(
+                categories = state.sidebarCategories,
+                initialQuery = groupFilterQuery,
+                onQueryChange = { groupFilterQuery = it },
+                onSelectCategory = { cat ->
+                    showGroupSearchDialog = false
+                    if (cat.isLocked) {
+                        pendingPinCategory = cat
+                    } else {
+                        onSelectCategory(cat.id)
+                        onSetMode(IptvGuideMode.GRID)
+                        focusTransitionNonce++
+                    }
+                },
+                onDismiss = {
+                    showGroupSearchDialog = false
+                    focusTransitionNonce++
+                },
+            )
+        }
+
         pendingPinCategory?.let { lockedCat ->
             IptvPinUnlockDialog(
                 categoryName = lockedCat.name,
-                onDismiss = { pendingPinCategory = null },
+                onDismiss = {
+                    pendingPinCategory = null
+                    focusTransitionNonce++
+                },
                 onSubmitPin = { pin, onWrong ->
                     onUnlockCategory(lockedCat.id, pin) { ok ->
-                        if (ok) pendingPinCategory = null else onWrong()
+                        if (ok) {
+                            pendingPinCategory = null
+                            focusTransitionNonce++
+                        } else {
+                            onWrong()
+                        }
                     }
                 },
             )
@@ -378,12 +517,14 @@ private fun IptvGuideHeroSection(
     nowFlow: StateFlow<Long>,
     catchUpEnabled: Boolean,
     showChannelLogos: Boolean,
+    primaryFocusRequester: FocusRequester,
     onWatchLive: (IptvChannel, IptvProgram?) -> Unit,
     onStartOver: (IptvChannel, IptvProgram) -> Unit,
     onToggleFavorite: (IptvChannel) -> Unit,
     onToggleReminder: (IptvChannel, IptvProgram) -> Unit,
     onOpenSettings: () -> Unit,
     onMoveUpToTopMenu: () -> Unit,
+    onMoveDownToLowerPane: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val hero by heroFlow.collectAsState()
@@ -403,11 +544,17 @@ private fun IptvGuideHeroSection(
         modifier = modifier
             .height(152.dp)
             .onPreviewKeyEvent { ev ->
-                if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionUp) {
-                    onMoveUpToTopMenu()
-                    true
-                } else {
-                    false
+                if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                when (ev.key) {
+                    Key.DirectionUp -> {
+                        onMoveUpToTopMenu()
+                        true
+                    }
+                    Key.DirectionDown -> {
+                        onMoveDownToLowerPane()
+                        true
+                    }
+                    else -> false
                 }
             },
         verticalAlignment = Alignment.CenterVertically,
@@ -542,6 +689,7 @@ private fun IptvGuideHeroSection(
                             label = "Play from Start",
                             icon = Icons.Rounded.Replay,
                             emphasized = true,
+                            focusRequester = primaryFocusRequester,
                             onClick = { onStartOver(channel, program) },
                         )
                     } else if (isUpcoming && program != null) {
@@ -549,6 +697,7 @@ private fun IptvGuideHeroSection(
                             label = if (hero.hasReminder) "Reminder Set" else "Remind Me",
                             icon = if (hero.hasReminder) Icons.Rounded.NotificationsActive else Icons.Rounded.Notifications,
                             emphasized = true,
+                            focusRequester = primaryFocusRequester,
                             onClick = { onToggleReminder(channel, program) },
                         )
                     } else {
@@ -556,6 +705,7 @@ private fun IptvGuideHeroSection(
                             label = "Watch Live",
                             icon = Icons.Rounded.PlayArrow,
                             emphasized = true,
+                            focusRequester = primaryFocusRequester,
                             onClick = { onWatchLive(channel, program) },
                         )
                     }
@@ -577,6 +727,7 @@ private fun IptvGuideHeroSection(
 
                 IptvTvCircleIconButton(
                     icon = Icons.Rounded.Settings,
+                    focusRequester = if (channel == null) primaryFocusRequester else null,
                     onClick = onOpenSettings,
                 )
             }
@@ -584,17 +735,14 @@ private fun IptvGuideHeroSection(
 
         Spacer(Modifier.width(20.dp))
 
-        // Right-side Preview Tile
+        // Right-side Preview Artwork Tile (visual only so D-pad stays on the crisp action row)
         Box(
             modifier = Modifier
                 .width(IptvDesignTokens.Tv.HeroPreviewWidth)
                 .height(IptvDesignTokens.Tv.HeroPreviewHeight)
                 .clip(RoundedCornerShape(IptvDesignTokens.Tv.HeroPreviewRadius))
                 .background(Brush.linearGradient(listOf(heroTint.copy(alpha = 0.85f), Color(0xFF0A1116))))
-                .border(0.5.dp, IptvDesignTokens.BorderSubtle, RoundedCornerShape(IptvDesignTokens.Tv.HeroPreviewRadius))
-                .clickable(enabled = channel != null) {
-                    if (channel != null) onWatchLive(channel, program)
-                },
+                .border(0.5.dp, IptvDesignTokens.BorderSubtle, RoundedCornerShape(IptvDesignTokens.Tv.HeroPreviewRadius)),
         ) {
             if (showChannelLogos && !channel?.logoUrl.isNullOrBlank()) {
                 val context = LocalContext.current
@@ -719,18 +867,19 @@ private fun HeroMetaBadge(label: String) {
 @Composable
 private fun IptvCategoriesSidebar(
     categories: List<IptvSidebarCategory>,
+    totalCategoryCount: Int,
     selectedCategoryId: String,
-    firstFocusRequester: FocusRequester,
+    selectedIndex: Int,
+    activeFilterQuery: String,
+    listState: LazyListState,
+    selectedFocusRequester: FocusRequester,
+    onOpenGroupSearch: () -> Unit,
+    onClearGroupFilter: () -> Unit,
+    onMoveUpToHero: () -> Unit,
     onSelectCategory: (IptvSidebarCategory) -> Unit,
     onEnterGrid: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
-    var groupFilterQuery by remember { mutableStateOf("") }
-    val filteredCategories = remember(categories, groupFilterQuery) {
-        val q = groupFilterQuery.trim()
-        if (q.isEmpty()) categories else categories.filter { it.name.contains(q, ignoreCase = true) }
-    }
-
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
             modifier = Modifier
@@ -747,77 +896,116 @@ private fun IptvCategoriesSidebar(
                 letterSpacing = 1.2.sp,
             )
             Text(
-                text = if (groupFilterQuery.isBlank()) "${categories.size} groups" else "${filteredCategories.size}/${categories.size}",
+                text = if (activeFilterQuery.isBlank()) "$totalCategoryCount groups" else "${categories.size}/$totalCategoryCount",
                 color = IptvDesignTokens.TextTertiary,
                 fontSize = 9.sp,
             )
         }
 
-        // Dedicated IPTV Group Filter / Search input for Android TV
-        var filterFocused by remember { mutableStateOf(false) }
+        // D-pad-friendly Group Search button (replaces inline BasicTextField to prevent IME focus traps)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 4.dp, vertical = 2.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(if (filterFocused) IptvDesignTokens.Surface2 else IptvDesignTokens.Surface1)
-                .border(
-                    width = if (filterFocused) 1.dp else 0.5.dp,
-                    color = if (filterFocused) Color.White else IptvDesignTokens.BorderSubtle,
-                    shape = RoundedCornerShape(8.dp),
-                )
-                .padding(horizontal = 8.dp, vertical = 6.dp),
+                .padding(horizontal = 2.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Icon(
-                imageVector = Icons.Rounded.Search,
-                contentDescription = "Search groups",
-                tint = if (filterFocused) Color.White else IptvDesignTokens.TextTertiary,
-                modifier = Modifier.size(13.dp),
-            )
-            Box(modifier = Modifier.weight(1f)) {
-                if (groupFilterQuery.isEmpty()) {
-                    Text(
-                        text = "Search groups…",
-                        color = IptvDesignTokens.TextTertiary,
-                        fontSize = 10.sp,
-                        maxLines = 1,
+            var searchBtnFocused by remember { mutableStateOf(false) }
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(30.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (searchBtnFocused) IptvDesignTokens.FocusBg else IptvDesignTokens.Surface1)
+                    .border(
+                        width = if (searchBtnFocused) 1.5.dp else 0.5.dp,
+                        color = if (searchBtnFocused) Color.White else IptvDesignTokens.BorderSubtle,
+                        shape = RoundedCornerShape(8.dp),
                     )
-                }
-                BasicTextField(
-                    value = groupFilterQuery,
-                    onValueChange = { groupFilterQuery = it },
-                    singleLine = true,
-                    textStyle = TextStyle(color = Color.White, fontSize = 11.sp),
-                    cursorBrush = SolidColor(Color.White),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .onFocusChanged { filterFocused = it.isFocused },
+                    .onFocusChanged { searchBtnFocused = it.isFocused }
+                    .onPreviewKeyEvent { ev ->
+                        if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                        when (ev.key) {
+                            Key.DirectionUp -> {
+                                onMoveUpToHero()
+                                true
+                            }
+                            Key.DirectionLeft -> true
+                            Key.DirectionRight -> {
+                                if (activeFilterQuery.isEmpty()) {
+                                    onEnterGrid()
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            else -> false
+                        }
+                    }
+                    .focusable()
+                    .clickable(onClick = onOpenGroupSearch)
+                    .padding(horizontal = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Search,
+                    contentDescription = "Search groups",
+                    tint = if (searchBtnFocused) IptvDesignTokens.FocusFg else IptvDesignTokens.TextSecondary,
+                    modifier = Modifier.size(13.dp),
+                )
+                Text(
+                    text = if (activeFilterQuery.isBlank()) "Search groups…" else "\"$activeFilterQuery\"",
+                    color = if (searchBtnFocused) IptvDesignTokens.FocusFg else if (activeFilterQuery.isBlank()) IptvDesignTokens.TextSecondary else Color.White,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
-            if (groupFilterQuery.isNotEmpty()) {
-                Icon(
-                    imageVector = Icons.Rounded.Close,
-                    contentDescription = "Clear group search",
-                    tint = Color.White,
+            if (activeFilterQuery.isNotEmpty()) {
+                var clearFocused by remember { mutableStateOf(false) }
+                Box(
                     modifier = Modifier
-                        .size(14.dp)
+                        .size(30.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (clearFocused) IptvDesignTokens.FocusBg else IptvDesignTokens.Surface2)
+                        .onFocusChanged { clearFocused = it.isFocused }
+                        .onPreviewKeyEvent { ev ->
+                            if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionUp) {
+                                onMoveUpToHero()
+                                true
+                            } else if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionRight) {
+                                onEnterGrid()
+                                true
+                            } else {
+                                false
+                            }
+                        }
                         .focusable()
-                        .clickable { groupFilterQuery = "" },
-                )
+                        .clickable(onClick = onClearGroupFilter),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Clear filter",
+                        tint = if (clearFocused) IptvDesignTokens.FocusFg else Color.White,
+                        modifier = Modifier.size(13.dp),
+                    )
+                }
             }
         }
         Spacer(Modifier.height(4.dp))
 
         LazyColumn(
+            state = listState,
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f),
             verticalArrangement = Arrangement.spacedBy(3.dp),
             contentPadding = PaddingValues(bottom = 24.dp),
         ) {
-            itemsIndexed(filteredCategories, key = { _, c -> c.id }) { idx, cat ->
+            itemsIndexed(categories, key = { _, c -> c.id }) { idx, cat ->
                 val isSelected = cat.id == selectedCategoryId
                 var isFocused by remember { mutableStateOf(false) }
                 val bg = when {
@@ -838,7 +1026,14 @@ private fun IptvCategoriesSidebar(
                         }
                         .clip(RoundedCornerShape(IptvDesignTokens.Tv.CategoryRadius))
                         .background(bg)
-                        .then(if (idx == 0) Modifier.focusRequester(firstFocusRequester) else Modifier)
+                        .then(
+                            if (isFocused) {
+                                Modifier.border(1.5.dp, Color.White, RoundedCornerShape(IptvDesignTokens.Tv.CategoryRadius))
+                            } else {
+                                Modifier
+                            },
+                        )
+                        .then(if (idx == selectedIndex) Modifier.focusRequester(selectedFocusRequester) else Modifier)
                         .onFocusChanged {
                             isFocused = it.isFocused
                             if (it.isFocused && !cat.isLocked) {
@@ -846,11 +1041,14 @@ private fun IptvCategoriesSidebar(
                             }
                         }
                         .onPreviewKeyEvent { ev ->
-                            if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionRight) {
-                                if (cat.isLocked) onSelectCategory(cat) else onEnterGrid()
-                                true
-                            } else {
-                                false
+                            if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                            when (ev.key) {
+                                Key.DirectionRight -> {
+                                    if (cat.isLocked) onSelectCategory(cat) else onEnterGrid()
+                                    true
+                                }
+                                Key.DirectionLeft -> true
+                                else -> false
                             }
                         }
                         .focusable()
@@ -907,6 +1105,9 @@ private fun IptvCategoriesSidebar(
                         .clip(RoundedCornerShape(IptvDesignTokens.Tv.CategoryRadius))
                         .background(if (isFocused) IptvDesignTokens.FocusBg else IptvDesignTokens.Surface1)
                         .onFocusChanged { isFocused = it.isFocused }
+                        .onPreviewKeyEvent { ev ->
+                            if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionLeft) true else false
+                        }
                         .focusable()
                         .clickable(onClick = onOpenSettings)
                         .padding(horizontal = 10.dp),
@@ -936,6 +1137,9 @@ private fun IptvGuideToolbar(
     state: IptvGuideUiState,
     nowFlow: StateFlow<Long>,
     showCategoryBackPill: Boolean,
+    firstFocusRequester: FocusRequester,
+    onMoveUpToHero: () -> Unit,
+    onMoveDownToGrid: () -> Unit,
     onBackToCategories: () -> Unit,
     onOpenSearch: () -> Unit,
     onCycleFilter: () -> Unit,
@@ -947,20 +1151,39 @@ private fun IptvGuideToolbar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(28.dp),
+            .height(28.dp)
+            .onPreviewKeyEvent { ev ->
+                if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                when (ev.key) {
+                    Key.DirectionUp -> {
+                        onMoveUpToHero()
+                        true
+                    }
+                    Key.DirectionDown -> {
+                        onMoveDownToGrid()
+                        true
+                    }
+                    else -> false
+                }
+            },
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         if (showCategoryBackPill) {
             val cat = state.selectedCategory
             IptvTvToolbarPill(
-                label = "${cat?.name ?: "All Channels"}  ${state.visibleChannels.size} channels",
+                label = "${cat?.name ?: "All Channels"} · ${state.visibleChannels.size}",
                 icon = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
+                focusRequester = firstFocusRequester,
                 onClick = onBackToCategories,
             )
         }
         Spacer(Modifier.weight(1f))
-        IptvTvToolbarIcon(Icons.Rounded.Search, onClick = onOpenSearch)
+        IptvTvToolbarIcon(
+            icon = Icons.Rounded.Search,
+            focusRequester = if (!showCategoryBackPill) firstFocusRequester else null,
+            onClick = onOpenSearch,
+        )
         IptvTvToolbarPill(
             label = state.filterChip.label,
             icon = Icons.Rounded.FilterList,
@@ -997,10 +1220,13 @@ private fun IptvEpgGrid(
     state: IptvGuideUiState,
     programsFlow: StateFlow<Map<String, List<IptvProgram>>>,
     nowFlow: StateFlow<Long>,
+    listState: LazyListState,
     horizontalScroll: androidx.compose.foundation.ScrollState,
-    firstItemFocusRequester: FocusRequester,
+    targetFocusIndex: Int,
+    targetItemFocusRequester: FocusRequester,
     onVisibleRangeChanged: (Int, Int) -> Unit,
-    onFocusEnteredGrid: () -> Unit,
+    onFocusEnteredGrid: (Int) -> Unit,
+    onUpFromFirstRow: () -> Unit,
     onLeftFromFirstColumn: () -> Unit,
     onHeroFocus: (IptvChannel, IptvProgram?) -> Unit,
     onWatchLive: (IptvChannel, IptvProgram?) -> Unit,
@@ -1009,7 +1235,6 @@ private fun IptvEpgGrid(
 ) {
     val programsMap by programsFlow.collectAsState()
     val now by nowFlow.collectAsState()
-    val listState = rememberLazyListState()
     val density = LocalDensity.current
 
     // Report visible rows lazily so SQLite only loads EPG around the viewport
@@ -1131,8 +1356,10 @@ private fun IptvEpgGrid(
                         trackWidthDp = trackWidthDp,
                         showLogos = state.settings.showChannelLogos,
                         horizontalScroll = horizontalScroll,
-                        firstFocusRequester = if (rowIdx == 0) firstItemFocusRequester else null,
-                        onFocusEnteredGrid = onFocusEnteredGrid,
+                        isFirstRow = rowIdx == 0,
+                        rowFocusRequester = if (rowIdx == targetFocusIndex) targetItemFocusRequester else null,
+                        onFocusEnteredGrid = { onFocusEnteredGrid(rowIdx) },
+                        onUpFromFirstRow = onUpFromFirstRow,
                         onLeftFromFirstColumn = onLeftFromFirstColumn,
                         onHeroFocus = onHeroFocus,
                         onWatchLive = onWatchLive,
@@ -1168,8 +1395,10 @@ private fun IptvEpgChannelRow(
     trackWidthDp: Dp,
     showLogos: Boolean,
     horizontalScroll: androidx.compose.foundation.ScrollState,
-    firstFocusRequester: FocusRequester?,
+    isFirstRow: Boolean,
+    rowFocusRequester: FocusRequester?,
     onFocusEnteredGrid: () -> Unit,
+    onUpFromFirstRow: () -> Unit,
     onLeftFromFirstColumn: () -> Unit,
     onHeroFocus: (IptvChannel, IptvProgram?) -> Unit,
     onWatchLive: (IptvChannel, IptvProgram?) -> Unit,
@@ -1181,7 +1410,15 @@ private fun IptvEpgChannelRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(IptvDesignTokens.Tv.RowHeight),
+            .height(IptvDesignTokens.Tv.RowHeight)
+            .onPreviewKeyEvent { ev ->
+                if (isFirstRow && ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionUp) {
+                    onUpFromFirstRow()
+                    true
+                } else {
+                    false
+                }
+            },
         verticalAlignment = Alignment.CenterVertically,
     ) {
         // Sticky Channel Cell
@@ -1191,7 +1428,14 @@ private fun IptvEpgChannelRow(
                 .fillMaxHeight()
                 .clip(RoundedCornerShape(IptvDesignTokens.Tv.CellRadius))
                 .background(if (channelFocused) IptvDesignTokens.FocusBg else IptvDesignTokens.Surface1)
-                .then(if (firstFocusRequester != null) Modifier.focusRequester(firstFocusRequester) else Modifier)
+                .then(
+                    if (channelFocused) {
+                        Modifier.border(1.5.dp, Color.White, RoundedCornerShape(IptvDesignTokens.Tv.CellRadius))
+                    } else {
+                        Modifier
+                    },
+                )
+                .then(if (rowFocusRequester != null) Modifier.focusRequester(rowFocusRequester) else Modifier)
                 .onFocusChanged {
                     channelFocused = it.isFocused
                     if (it.isFocused) {
@@ -1414,12 +1658,13 @@ internal fun IptvTvPillButton(
     label: String,
     icon: ImageVector? = null,
     emphasized: Boolean = false,
+    focusRequester: FocusRequester? = null,
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
     val bg = when {
         focused -> IptvDesignTokens.FocusBg
-        emphasized -> Color.White.copy(alpha = 0.92f)
+        emphasized -> Color.White.copy(alpha = 0.88f)
         else -> IptvDesignTokens.Surface2
     }
     val fg = if (focused || emphasized) IptvDesignTokens.FocusFg else Color.White
@@ -1428,12 +1673,16 @@ internal fun IptvTvPillButton(
         modifier = Modifier
             .height(30.dp)
             .graphicsLayer {
-                val s = if (focused) 1.03f else 1f
+                val s = if (focused) 1.05f else 1f
                 scaleX = s
                 scaleY = s
             }
             .clip(CircleShape)
             .background(bg)
+            .then(
+                if (focused) Modifier.border(2.dp, Color.White, CircleShape) else Modifier,
+            )
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .onFocusChanged { focused = it.isFocused }
             .focusable()
             .clickable(onClick = onClick)
@@ -1452,6 +1701,7 @@ internal fun IptvTvPillButton(
 internal fun IptvTvCircleIconButton(
     icon: ImageVector,
     tint: Color = Color.White,
+    focusRequester: FocusRequester? = null,
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -1459,12 +1709,14 @@ internal fun IptvTvCircleIconButton(
         modifier = Modifier
             .size(30.dp)
             .graphicsLayer {
-                val s = if (focused) 1.05f else 1f
+                val s = if (focused) 1.08f else 1f
                 scaleX = s
                 scaleY = s
             }
             .clip(CircleShape)
             .background(if (focused) IptvDesignTokens.FocusBg else IptvDesignTokens.Surface2)
+            .then(if (focused) Modifier.border(2.dp, Color.White, CircleShape) else Modifier)
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .onFocusChanged { focused = it.isFocused }
             .focusable()
             .clickable(onClick = onClick),
@@ -1483,6 +1735,7 @@ internal fun IptvTvCircleIconButton(
 private fun IptvTvToolbarPill(
     label: String,
     icon: ImageVector? = null,
+    focusRequester: FocusRequester? = null,
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -1491,6 +1744,8 @@ private fun IptvTvToolbarPill(
             .height(26.dp)
             .clip(CircleShape)
             .background(if (focused) IptvDesignTokens.FocusBg else IptvDesignTokens.Surface1)
+            .then(if (focused) Modifier.border(1.5.dp, Color.White, CircleShape) else Modifier)
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .onFocusChanged { focused = it.isFocused }
             .focusable()
             .clickable(onClick = onClick)
@@ -1509,6 +1764,7 @@ private fun IptvTvToolbarPill(
 @Composable
 private fun IptvTvToolbarIcon(
     icon: ImageVector,
+    focusRequester: FocusRequester? = null,
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -1517,6 +1773,8 @@ private fun IptvTvToolbarIcon(
             .size(26.dp)
             .clip(CircleShape)
             .background(if (focused) IptvDesignTokens.FocusBg else IptvDesignTokens.Surface1)
+            .then(if (focused) Modifier.border(1.5.dp, Color.White, CircleShape) else Modifier)
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .onFocusChanged { focused = it.isFocused }
             .focusable()
             .clickable(onClick = onClick),
@@ -1531,6 +1789,203 @@ private fun IptvTvToolbarIcon(
     }
 }
 
+/**
+ * TV-remote-native Group Search modal using a compact single-row D-pad keyboard
+ * and filtered IPTV category list (avoids inline BasicTextField focus traps).
+ */
+@Composable
+private fun IptvTvGroupSearchDialog(
+    categories: List<IptvSidebarCategory>,
+    initialQuery: String,
+    onQueryChange: (String) -> Unit,
+    onSelectCategory: (IptvSidebarCategory) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var query by remember(initialQuery) { mutableStateOf(initialQuery) }
+    var numericMode by remember { mutableStateOf(false) }
+    val firstKeyFocusRequester = remember { FocusRequester() }
+
+    val filtered = remember(categories, query) {
+        val q = query.trim()
+        if (q.isEmpty()) categories else categories.filter { it.name.contains(q, ignoreCase = true) }
+    }
+
+    BackHandler(onBack = onDismiss)
+
+    LaunchedEffect(Unit) {
+        repeat(4) {
+            withFrameNanos { }
+            if (runCatching { firstKeyFocusRequester.requestFocus() }.isSuccess) return@LaunchedEffect
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.78f)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth(0.74f)
+                .fillMaxHeight(0.80f)
+                .clip(RoundedCornerShape(18.dp))
+                .background(IptvDesignTokens.MenuPanelBg)
+                .border(0.75.dp, IptvDesignTokens.BorderSubtle, RoundedCornerShape(18.dp))
+                .padding(20.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(Icons.Rounded.Search, contentDescription = null, tint = IptvDesignTokens.TextSecondary, modifier = Modifier.size(18.dp))
+                Text(
+                    text = query.ifEmpty { "Search IPTV groups…" },
+                    color = if (query.isEmpty()) IptvDesignTokens.TextTertiary else Color.White,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = "${filtered.size} / ${categories.size}",
+                    color = IptvDesignTokens.TextTertiary,
+                    fontSize = 11.sp,
+                )
+                IptvTvPillButton("Clear") {
+                    query = ""
+                    onQueryChange("")
+                }
+                IptvTvPillButton("Done", emphasized = true, onClick = onDismiss)
+            }
+
+            Spacer(Modifier.height(10.dp))
+
+            val keys = if (numericMode) {
+                listOf("ABC", "SPACE") + ('0'..'9').map { it.toString() }
+            } else {
+                listOf("123", "SPACE") + ('a'..'z').map { it.toString() }
+            }
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                items(keys) { key ->
+                    var focused by remember { mutableStateOf(false) }
+                    Box(
+                        modifier = Modifier
+                            .height(28.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (focused) IptvDesignTokens.FocusBg else IptvDesignTokens.Surface1)
+                            .then(if (key == "a" || (numericMode && key == "0")) Modifier.focusRequester(firstKeyFocusRequester) else Modifier)
+                            .onFocusChanged { focused = it.isFocused }
+                            .focusable()
+                            .clickable {
+                                when (key) {
+                                    "123" -> numericMode = true
+                                    "ABC" -> numericMode = false
+                                    "SPACE" -> {
+                                        query = "$query "
+                                        onQueryChange(query)
+                                    }
+                                    else -> {
+                                        query += key
+                                        onQueryChange(query)
+                                    }
+                                }
+                            }
+                            .padding(horizontal = if (key.length > 1) 9.dp else 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = key,
+                            color = if (focused) IptvDesignTokens.FocusFg else Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+                item {
+                    var focused by remember { mutableStateOf(false) }
+                    Box(
+                        modifier = Modifier
+                            .height(28.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (focused) IptvDesignTokens.FocusBg else IptvDesignTokens.Surface2)
+                            .onFocusChanged { focused = it.isFocused }
+                            .focusable()
+                            .clickable {
+                                if (query.isNotEmpty()) {
+                                    query = query.dropLast(1)
+                                    onQueryChange(query)
+                                }
+                            }
+                            .padding(horizontal = 10.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.Backspace,
+                            contentDescription = "Backspace",
+                            tint = if (focused) IptvDesignTokens.FocusFg else Color.White,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
+            Box(modifier = Modifier.fillMaxWidth().height(0.5.dp).background(IptvDesignTokens.BorderSubtle))
+            Spacer(Modifier.height(8.dp))
+
+            if (filtered.isEmpty()) {
+                Box(modifier = Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                    Text("No groups matching \"$query\".", color = IptvDesignTokens.TextTertiary, fontSize = 12.sp)
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    contentPadding = PaddingValues(bottom = 12.dp),
+                ) {
+                    items(filtered, key = { it.id }) { cat ->
+                        var focused by remember { mutableStateOf(false) }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(36.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (focused) IptvDesignTokens.FocusBg else IptvDesignTokens.Surface1)
+                                .onFocusChanged { focused = it.isFocused }
+                                .focusable()
+                                .clickable { onSelectCategory(cat) }
+                                .padding(horizontal = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = cat.name,
+                                color = if (focused) IptvDesignTokens.FocusFg else Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = "${cat.count} channels",
+                                color = if (focused) IptvDesignTokens.FocusFg.copy(alpha = 0.7f) else IptvDesignTokens.TextTertiary,
+                                fontSize = 10.sp,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun IptvPinUnlockDialog(
     categoryName: String,
@@ -1539,12 +1994,21 @@ private fun IptvPinUnlockDialog(
 ) {
     var digits by remember { mutableStateOf("") }
     var wrong by remember { mutableStateOf(false) }
+    val firstDigitFocusRequester = remember { FocusRequester() }
+
+    BackHandler(onBack = onDismiss)
+
+    LaunchedEffect(Unit) {
+        repeat(4) {
+            withFrameNanos { }
+            if (runCatching { firstDigitFocusRequester.requestFocus() }.isSuccess) return@LaunchedEffect
+        }
+    }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.72f))
-            .clickable(onClick = onDismiss),
+            .background(Color.Black.copy(alpha = 0.76f)),
         contentAlignment = Alignment.Center,
     ) {
         Column(
@@ -1578,7 +2042,10 @@ private fun IptvPinUnlockDialog(
                 pad.forEach { row ->
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         row.forEach { key ->
-                            IptvTvPillButton(label = key) {
+                            IptvTvPillButton(
+                                label = key,
+                                focusRequester = if (key == "1") firstDigitFocusRequester else null,
+                            ) {
                                 wrong = false
                                 when (key) {
                                     "C" -> digits = ""

@@ -29,6 +29,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -54,6 +56,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -114,19 +117,43 @@ fun IptvTvPlayerScreen(
 
     val rootFocusRequester = remember { FocusRequester() }
     val playPauseFocusRequester = remember { FocusRequester() }
+    val retryFocusRequester = remember { FocusRequester() }
+    val miniGuideFocusRequester = remember { FocusRequester() }
+    val audioFirstFocusRequester = remember { FocusRequester() }
+    val playbackMenuFirstFocusRequester = remember { FocusRequester() }
+    val miniGuideListState = rememberLazyListState()
 
     // Auto-hide controls after 6s while playing with no open panel
     LaunchedEffect(controlsVisible, lastInteractionMs, state.isPlaying, activePanel) {
         if (controlsVisible && state.isPlaying && activePanel == PlayerOverlayPanel.NONE) {
             delay(6_000L)
             controlsVisible = false
-            runCatching { rootFocusRequester.requestFocus() }
         }
     }
 
-    LaunchedEffect(controlsVisible) {
-        if (controlsVisible && activePanel == PlayerOverlayPanel.NONE) {
-            runCatching { playPauseFocusRequester.requestFocus() }
+    // Frame-safe focus routing across panels, controls, error dialog, and hidden HUD
+    LaunchedEffect(controlsVisible, activePanel, state.phase) {
+        suspend fun tryFocus(requester: FocusRequester) {
+            repeat(6) {
+                withFrameNanos { }
+                if (runCatching { requester.requestFocus() }.isSuccess) return
+            }
+        }
+        when {
+            activePanel == PlayerOverlayPanel.MINI_GUIDE -> {
+                val activeIdx = state.categoryChannels.indexOfFirst {
+                    it.channelKey == state.channel?.channelKey && it.accountId == state.channel?.accountId
+                }.coerceAtLeast(0)
+                if (state.categoryChannels.isNotEmpty()) {
+                    runCatching { miniGuideListState.scrollToItem(activeIdx) }
+                }
+                tryFocus(miniGuideFocusRequester)
+            }
+            activePanel == PlayerOverlayPanel.AUDIO -> tryFocus(audioFirstFocusRequester)
+            activePanel == PlayerOverlayPanel.PLAYBACK_MENU -> tryFocus(playbackMenuFirstFocusRequester)
+            state.phase == IptvPlaybackPhase.ERROR -> tryFocus(retryFocusRequester)
+            controlsVisible -> tryFocus(playPauseFocusRequester)
+            else -> tryFocus(rootFocusRequester)
         }
     }
 
@@ -156,6 +183,43 @@ fun IptvTvPlayerScreen(
             .onPreviewKeyEvent { ev ->
                 if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                 bumpActivity()
+                when (ev.key) {
+                    Key.Menu -> {
+                        activePanel = if (activePanel == PlayerOverlayPanel.PLAYBACK_MENU) {
+                            PlayerOverlayPanel.NONE
+                        } else {
+                            PlayerOverlayPanel.PLAYBACK_MENU
+                        }
+                        return@onPreviewKeyEvent true
+                    }
+                    Key.Guide, Key.Bookmark -> {
+                        activePanel = if (activePanel == PlayerOverlayPanel.MINI_GUIDE) {
+                            PlayerOverlayPanel.NONE
+                        } else {
+                            PlayerOverlayPanel.MINI_GUIDE
+                        }
+                        return@onPreviewKeyEvent true
+                    }
+                    Key.Info -> {
+                        showStatsHud = !showStatsHud
+                        return@onPreviewKeyEvent true
+                    }
+                    Key.MediaPlayPause, Key.MediaPlay, Key.MediaPause -> {
+                        controller.togglePlayPause()
+                        controlsVisible = true
+                        return@onPreviewKeyEvent true
+                    }
+                    Key.MediaRewind -> {
+                        controller.seekRelative(-10_000L)
+                        controlsVisible = true
+                        return@onPreviewKeyEvent true
+                    }
+                    Key.MediaFastForward -> {
+                        controller.seekRelative(30_000L)
+                        controlsVisible = true
+                        return@onPreviewKeyEvent true
+                    }
+                }
                 if (activePanel == PlayerOverlayPanel.NONE && !controlsVisible) {
                     when (ev.key) {
                         Key.DirectionUp, Key.ChannelUp -> {
@@ -168,12 +232,23 @@ fun IptvTvPlayerScreen(
                             controlsVisible = true
                             return@onPreviewKeyEvent true
                         }
-                        Key.DirectionCenter, Key.Enter, Key.DirectionLeft, Key.DirectionRight -> {
+                        Key.DirectionLeft -> {
+                            if (!state.isLiveMode || !state.isAtLiveEdge) {
+                                controller.seekRelative(-10_000L)
+                                controlsVisible = true
+                            } else {
+                                activePanel = PlayerOverlayPanel.MINI_GUIDE
+                            }
+                            return@onPreviewKeyEvent true
+                        }
+                        Key.DirectionRight -> {
+                            if (!state.isLiveMode || !state.isAtLiveEdge) {
+                                controller.seekRelative(30_000L)
+                            }
                             controlsVisible = true
                             return@onPreviewKeyEvent true
                         }
-                        Key.MediaPlayPause -> {
-                            controller.togglePlayPause()
+                        Key.DirectionCenter, Key.Enter -> {
                             controlsVisible = true
                             return@onPreviewKeyEvent true
                         }
@@ -193,13 +268,15 @@ fun IptvTvPlayerScreen(
                 false
             },
     ) {
-        // Video surface
+        // Video surface (non-focusable so Compose overlays & D-pad handler own remote focus)
         key(state.playerGeneration) {
             AndroidView(
                 factory = { ctx ->
                     PlayerView(ctx).apply {
                         useController = false
                         keepScreenOn = true
+                        isFocusable = false
+                        isFocusableInTouchMode = false
                         layoutParams = ViewGroup.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT,
                             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -255,7 +332,7 @@ fun IptvTvPlayerScreen(
                     if (state.phase == IptvPlaybackPhase.ERROR) {
                         Spacer(Modifier.height(10.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            IptvTvPillButton("Retry", emphasized = true) { controller.retryNow() }
+                            IptvTvPillButton("Retry", emphasized = true, focusRequester = retryFocusRequester) { controller.retryNow() }
                             IptvTvPillButton("Close") { onClose() }
                         }
                     }
@@ -563,12 +640,18 @@ fun IptvTvPlayerScreen(
                 Text("AUDIO", color = IptvDesignTokens.TextTertiary, fontSize = 9.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.2.sp)
                 Spacer(Modifier.height(4.dp))
                 if (state.audioTracks.isEmpty()) {
-                    Text("Default track", color = Color.White, fontSize = 12.sp)
+                    MenuActionRow(
+                        label = "Default track",
+                        checked = true,
+                        focusRequester = audioFirstFocusRequester,
+                        onClick = { activePanel = PlayerOverlayPanel.NONE },
+                    )
                 } else {
-                    state.audioTracks.forEach { track ->
+                    state.audioTracks.forEachIndexed { idx, track ->
                         MenuActionRow(
                             label = track.label,
                             checked = track.isSelected,
+                            focusRequester = if (idx == 0) audioFirstFocusRequester else null,
                             onClick = {
                                 controller.selectAudioTrack(track)
                                 activePanel = PlayerOverlayPanel.NONE
@@ -603,10 +686,21 @@ fun IptvTvPlayerScreen(
                     MenuSectionCaption("AUDIO")
                 }
                 if (state.audioTracks.isEmpty()) {
-                    item { Text("Default track", color = IptvDesignTokens.TextSecondary, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) }
+                    item {
+                        MenuActionRow(
+                            label = "Default track",
+                            checked = true,
+                            focusRequester = playbackMenuFirstFocusRequester,
+                            onClick = {},
+                        )
+                    }
                 } else {
-                    items(state.audioTracks, key = { it.id }) { tr ->
-                        MenuActionRow(tr.label, checked = tr.isSelected) { controller.selectAudioTrack(tr) }
+                    itemsIndexed(state.audioTracks, key = { _, it -> it.id }) { idx, tr ->
+                        MenuActionRow(
+                            label = tr.label,
+                            checked = tr.isSelected,
+                            focusRequester = if (idx == 0) playbackMenuFirstFocusRequester else null,
+                        ) { controller.selectAudioTrack(tr) }
                     }
                 }
                 item {
@@ -679,15 +773,20 @@ fun IptvTvPlayerScreen(
             ) {
                 Text("Channels", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(8.dp))
+                val activeMiniIdx = state.categoryChannels.indexOfFirst {
+                    it.channelKey == state.channel?.channelKey && it.accountId == state.channel?.accountId
+                }.coerceAtLeast(0)
                 LazyColumn(
+                    state = miniGuideListState,
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                     contentPadding = PaddingValues(bottom = 12.dp),
                 ) {
-                    items(state.categoryChannels, key = { "${it.accountId}|${it.channelKey}" }) { ch ->
+                    itemsIndexed(state.categoryChannels, key = { _, it -> "${it.accountId}|${it.channelKey}" }) { idx, ch ->
                         val active = ch.channelKey == state.channel?.channelKey && ch.accountId == state.channel?.accountId
                         MenuActionRow(
                             label = "${ch.number}  ${ch.name}",
                             checked = active,
+                            focusRequester = if (idx == activeMiniIdx) miniGuideFocusRequester else null,
                             onClick = {
                                 controller.openLive(ch, state.categoryChannels)
                                 activePanel = PlayerOverlayPanel.NONE
@@ -864,6 +963,7 @@ private fun MenuActionRow(
     label: String,
     checked: Boolean = false,
     trailing: String? = null,
+    focusRequester: FocusRequester? = null,
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -873,6 +973,8 @@ private fun MenuActionRow(
             .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
             .background(if (focused) IptvDesignTokens.FocusBg else Color.Transparent)
+            .then(if (focused) Modifier.border(1.5.dp, Color.White, RoundedCornerShape(8.dp)) else Modifier)
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .onFocusChanged { focused = it.isFocused }
             .focusable()
             .clickable(onClick = onClick)

@@ -32,19 +32,30 @@ import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Tv
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -61,6 +72,7 @@ import org.siloserver.silo.mpv.MpvDeinterlaceMode
 import org.siloserver.silo.mpv.MpvHwDecMode
 import org.siloserver.silo.mpv.MpvSettings
 import org.siloserver.silo.mpv.MpvSettingsStore
+import org.siloserver.silo.mpv.MpvVideoOutput
 import org.siloserver.silo.iptv.IptvAccount
 import org.siloserver.silo.iptv.IptvAccountType
 import org.siloserver.silo.iptv.IptvBufferSize
@@ -100,6 +112,14 @@ fun IptvTvSettingsScreen(
     var showAddXtreamForm by remember { mutableStateOf(false) }
     var showAddM3uForm by remember { mutableStateOf(false) }
     var showPinEditor by remember { mutableStateOf(false) }
+    val firstSectionFocusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(Unit) {
+        repeat(5) {
+            withFrameNanos { }
+            if (runCatching { firstSectionFocusRequester.requestFocus() }.isSuccess) return@LaunchedEffect
+        }
+    }
 
     BackHandler {
         when {
@@ -171,6 +191,7 @@ fun IptvTvSettingsScreen(
                         section = sec,
                         subtitle = subtitle,
                         selected = selectedSection == sec,
+                        focusRequester = if (sec == SettingsSection.ACCOUNTS) firstSectionFocusRequester else null,
                         onClick = {
                             selectedSection = sec
                             showAddXtreamForm = false
@@ -449,8 +470,18 @@ fun IptvTvSettingsScreen(
                                     onToggle = { scope.launch { mpvSettingsStore.setIptvUseMpv(it) } },
                                 )
                                 SettingsValueRow(
+                                    title = "MPV Video Output",
+                                    subtitle = "Auto uses TV-safe GPU Compat; try MediaCodec Direct if you see a green screen",
+                                    value = mpvSettings.videoOutput.label,
+                                    onClick = {
+                                        val all = MpvVideoOutput.entries
+                                        val next = all[(all.indexOf(mpvSettings.videoOutput) + 1) % all.size]
+                                        scope.launch { mpvSettingsStore.setVideoOutput(next) }
+                                    },
+                                )
+                                SettingsValueRow(
                                     title = "MPV Hardware Decoding",
-                                    subtitle = "Auto (Safe) is best for most Android TV boxes; Hardware Direct for 4K",
+                                    subtitle = "Auto (Safe) uses zero-copy MediaCodec on TV; Software (CPU) as fallback",
                                     value = mpvSettings.hwdecMode.label,
                                     onClick = {
                                         val all = MpvHwDecMode.entries
@@ -540,9 +571,22 @@ fun IptvTvSettingsScreen(
 fun IptvTvEmptyOnboardingScreen(
     contentTopInset: Dp,
     viewModel: IptvGuideViewModel,
+    focusRequest: Int = 0,
+    onInitialContentFocus: () -> Unit = {},
     onRequestTopMenuFocus: () -> Unit,
 ) {
     var mode by remember { mutableStateOf(IptvAccountType.XTREAM) }
+    val firstFocusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(focusRequest) {
+        repeat(5) {
+            withFrameNanos { }
+            if (runCatching { firstFocusRequester.requestFocus() }.isSuccess) {
+                onInitialContentFocus()
+                return@LaunchedEffect
+            }
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -550,7 +594,18 @@ fun IptvTvEmptyOnboardingScreen(
             .background(IptvDesignTokens.BackgroundBrush)
             .padding(top = contentTopInset, start = IptvDesignTokens.Tv.PageMargin, end = IptvDesignTokens.Tv.PageMargin),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.onPreviewKeyEvent { ev ->
+                if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionUp) {
+                    onRequestTopMenuFocus()
+                    true
+                } else {
+                    false
+                }
+            },
+        ) {
             Box(
                 modifier = Modifier
                     .size(34.dp)
@@ -569,7 +624,11 @@ fun IptvTvEmptyOnboardingScreen(
                 )
             }
             Spacer(Modifier.weight(1f))
-            IptvTvPillButton("Xtream Codes", emphasized = mode == IptvAccountType.XTREAM) { mode = IptvAccountType.XTREAM }
+            IptvTvPillButton(
+                label = "Xtream Codes",
+                emphasized = mode == IptvAccountType.XTREAM,
+                focusRequester = firstFocusRequester,
+            ) { mode = IptvAccountType.XTREAM }
             IptvTvPillButton("M3U Playlist", emphasized = mode == IptvAccountType.M3U) { mode = IptvAccountType.M3U }
         }
 
@@ -602,6 +661,7 @@ private fun SettingsSidebarItem(
     section: SettingsSection,
     subtitle: String,
     selected: Boolean,
+    focusRequester: FocusRequester? = null,
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -618,6 +678,8 @@ private fun SettingsSidebarItem(
             .height(IptvDesignTokens.Tv.SettingsRowHeight)
             .clip(RoundedCornerShape(IptvDesignTokens.Tv.SettingsRadius))
             .background(bg)
+            .then(if (focused) Modifier.border(1.5.dp, Color.White, RoundedCornerShape(IptvDesignTokens.Tv.SettingsRadius)) else Modifier)
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .onFocusChanged {
                 focused = it.isFocused
                 if (it.isFocused) onClick()
@@ -911,6 +973,7 @@ private fun TvInputField(
     onValueChange: (String) -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
+    val focusManager = LocalFocusManager.current
     Column(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
         Text(label, color = IptvDesignTokens.TextTertiary, fontSize = 9.sp, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(3.dp))
@@ -920,7 +983,7 @@ private fun TvInputField(
                 .clip(RoundedCornerShape(8.dp))
                 .background(if (focused) Color.White.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.08f))
                 .border(
-                    width = if (focused) 1.dp else 0.5.dp,
+                    width = if (focused) 1.5.dp else 0.5.dp,
                     color = if (focused) Color.White else IptvDesignTokens.BorderSubtle,
                     shape = RoundedCornerShape(8.dp),
                 )
@@ -938,7 +1001,15 @@ private fun TvInputField(
                 visualTransformation = if (isPassword) PasswordVisualTransformation() else VisualTransformation.None,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .onFocusChanged { focused = it.isFocused },
+                    .onFocusChanged { focused = it.isFocused }
+                    .onPreviewKeyEvent { ev ->
+                        if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                        when (ev.key) {
+                            Key.DirectionDown -> focusManager.moveFocus(FocusDirection.Down)
+                            Key.DirectionUp -> focusManager.moveFocus(FocusDirection.Up)
+                            else -> false
+                        }
+                    },
             )
         }
     }

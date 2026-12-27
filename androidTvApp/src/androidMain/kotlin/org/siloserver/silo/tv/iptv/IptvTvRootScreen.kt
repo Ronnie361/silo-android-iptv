@@ -6,6 +6,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -26,7 +27,10 @@ private enum class IptvTvSurface { GUIDE, SEARCH, SETTINGS, PLAYER }
 @Composable
 fun IptvTvRootScreen(
     contentTopInset: Dp,
+    focusRequest: Int = 0,
+    onInitialContentFocus: () -> Unit = {},
     onRequestTopMenuFocus: () -> Unit,
+    onContentUpFallbackChanged: ((((Boolean) -> Boolean)?) -> Unit)? = null,
     onFullScreenPlayerChanged: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
@@ -34,6 +38,7 @@ fun IptvTvRootScreen(
     val playerController: IptvPlayerController = koinInject()
     val state by viewModel.uiState.collectAsState()
     var surface by remember { mutableStateOf(IptvTvSurface.GUIDE) }
+    var guideReturnNonce by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(Unit) {
         IptvSyncWorker.schedule(context)
@@ -43,6 +48,11 @@ fun IptvTvRootScreen(
         onFullScreenPlayerChanged(surface == IptvTvSurface.PLAYER)
     }
 
+    fun returnToGuide() {
+        surface = IptvTvSurface.GUIDE
+        guideReturnNonce++
+    }
+
     Box(modifier = Modifier.fillMaxSize()) {
         when (surface) {
             IptvTvSurface.GUIDE -> {
@@ -50,6 +60,8 @@ fun IptvTvRootScreen(
                     IptvTvEmptyOnboardingScreen(
                         contentTopInset = contentTopInset,
                         viewModel = viewModel,
+                        focusRequest = focusRequest + guideReturnNonce,
+                        onInitialContentFocus = onInitialContentFocus,
                         onRequestTopMenuFocus = onRequestTopMenuFocus,
                     )
                 } else {
@@ -61,6 +73,9 @@ fun IptvTvRootScreen(
                         programsFlow = viewModel.programsByChannelKey,
                         bannerFlow = viewModel.bannerMessage,
                         contentTopInset = contentTopInset,
+                        focusRequest = focusRequest + guideReturnNonce,
+                        onInitialContentFocus = onInitialContentFocus,
+                        onContentUpFallbackChanged = onContentUpFallbackChanged,
                         onSelectCategory = viewModel::selectCategory,
                         onUnlockCategory = viewModel::unlockCategoryWithPin,
                         onSetMode = viewModel::setMode,
@@ -112,7 +127,7 @@ fun IptvTvRootScreen(
                         }
                         surface = IptvTvSurface.PLAYER
                     },
-                    onBack = { surface = IptvTvSurface.GUIDE },
+                    onBack = ::returnToGuide,
                 )
             }
 
@@ -121,7 +136,7 @@ fun IptvTvRootScreen(
                     state = state,
                     viewModel = viewModel,
                     contentTopInset = contentTopInset,
-                    onBack = { surface = IptvTvSurface.GUIDE },
+                    onBack = ::returnToGuide,
                 )
             }
 
@@ -134,7 +149,7 @@ fun IptvTvRootScreen(
                     isFavorite = isFav,
                     showStatsByDefault = state.settings.showStatsHudByDefault,
                     onToggleFavorite = viewModel::toggleFavorite,
-                    onClose = { surface = IptvTvSurface.GUIDE },
+                    onClose = ::returnToGuide,
                 )
             }
         }

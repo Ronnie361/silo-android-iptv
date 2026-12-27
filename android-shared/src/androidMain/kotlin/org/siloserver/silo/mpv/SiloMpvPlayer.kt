@@ -34,6 +34,7 @@ import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.Size
 import androidx.media3.common.util.UnstableApi
 import dev.jdtech.mpv.MPVLib
+import org.siloserver.silo.common.player.TvModeDetector
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
@@ -255,6 +256,7 @@ class SiloMpvPlayer(
     // Accessed strictly on mpvQueue
     private var surfaceAttachedToMpv = false
     private var mpvAttachedSurface: Surface? = null
+    private var resolvedActiveVo: String = "gpu"
     @Volatile private var lastAudioDelaySec: Double = 0.0
     @Volatile private var lastSubtitleDelaySec: Double = 0.0
 
@@ -347,6 +349,16 @@ class SiloMpvPlayer(
         // Suppress verbose ("v") JNI log callbacks that flood event_thread on release builds.
         runCatching { instance.requestLogMessages("warn") }
 
+        val isTv = TvModeDetector.isTv(appContext)
+        val customOptions = parseCustomMpvConf(settings.customMpvConf)
+        val customVoOverride = extractCustomVoOverride(settings.customMpvConf)
+        val pipeline = resolveVideoPipeline(
+            settings = settings,
+            isTv = isTv,
+            customVoOverride = customVoOverride,
+        )
+        resolvedActiveVo = pipeline.vo
+
         instance.setOptionString("config", "yes")
         instance.setOptionString("config-dir", configDir.path)
         instance.setOptionString("gpu-shader-cache-dir", cacheDir.path)
@@ -354,13 +366,21 @@ class SiloMpvPlayer(
         instance.setOptionString("profile", "fast")
         // Stay on vo=null until attachSurfaceOnQueue() attaches a valid Android Surface.
         instance.setOptionString("vo", "null")
-        instance.setOptionString("gpu-context", "android")
-        instance.setOptionString("opengl-es", "yes")
+        if (pipeline.vo != "mediacodec_embed") {
+            instance.setOptionString("gpu-context", "android")
+            instance.setOptionString("opengl-es", "yes")
+            if (pipeline.gpuDumbMode) {
+                instance.setOptionString("gpu-dumb-mode", "yes")
+            }
+        }
         instance.setOptionString("force-window", "no")
-        instance.setOptionString("hwdec", settings.hwdecMode.mpvValue)
-        instance.setOptionString("hwdec-codecs", "h264,hevc,mpeg4,mpeg2video,vp8,vp9,av1")
+        instance.setOptionString("hwdec", pipeline.hwdec)
+        instance.setOptionString("hwdec-codecs", pipeline.hwdecCodecs)
         instance.setOptionString("ao", "audiotrack,opensles")
-        instance.setOptionString("deinterlace", settings.deinterlaceMode.mpvValue)
+        instance.setOptionString(
+            "deinterlace",
+            if (pipeline.vo == "mediacodec_embed") "no" else settings.deinterlaceMode.mpvValue,
+        )
 
         // Network resilience — recover from proxy idle drops / Wi-Fi blips instead of silent EOF.
         instance.setOptionString("tls-verify", "no")
@@ -397,7 +417,6 @@ class SiloMpvPlayer(
 
         // Apply user-authored custom mpv.conf options AFTER built-in defaults so explicit
         // overrides (e.g. demuxer-max-bytes, sub-font-size, deband, tone-mapping) take effect.
-        val customOptions = parseCustomMpvConf(settings.customMpvConf)
         for ((key, value) in customOptions) {
             val rc = runCatching { instance.setOptionString(key, value) }.getOrDefault(-1)
             if (rc < 0) {
@@ -441,7 +460,7 @@ class SiloMpvPlayer(
 
         Log.i(
             TAG,
-            "MPV created fresh (hwdec=${settings.hwdecMode.mpvValue}, deinterlace=${settings.deinterlaceMode.mpvValue}, back=${backMb}MiB, fwd=${forwardMb}MiB, totalRam=${totalRamMb}MiB, live=$isLiveOptimized)",
+            "MPV created fresh (vo=${pipeline.vo}, hwdec=${pipeline.hwdec}, gpuDumb=${pipeline.gpuDumbMode}, tv=$isTv, deinterlace=${settings.deinterlaceMode.mpvValue}, back=${backMb}MiB, fwd=${forwardMb}MiB, totalRam=${totalRamMb}MiB, live=$isLiveOptimized)",
         )
         return instance
     }
@@ -528,7 +547,7 @@ class SiloMpvPlayer(
                 instance.setPropertyString("android-surface-size", "${sz.width}x${sz.height}")
             }
             instance.setOptionString("force-window", "yes")
-            instance.setOptionString("vo", "gpu")
+            instance.setOptionString("vo", resolvedActiveVo)
             surfaceAttachedToMpv = true
             mpvAttachedSurface = surface
         }.onFailure {
@@ -1767,6 +1786,91 @@ class SiloMpvPlayer(
             "force-window",
             "gpu-context",
         )
+
+        private val ALLOWED_ANDROID_VOS = setOf("gpu", "gpu-next", "mediacodec_embed")
+
+        internal data class MpvVideoPipeline(
+            val vo: String,
+            val hwdec: String,
+            val gpuDumbMode: Boolean,
+            val hwdecCodecs: String,
+        )
+
+        /**
+         * Resolves Android-safe `vo` + `hwdec` + `gpu-dumb-mode` settings.
+         *
+         * On Android TV set-top boxes (Amlogic/Rockchip/MediaTek/Mali), `hwdec=mediacodec-copy`
+         * and multi-pass GPU FBO shaders frequently produce a green screen with audio still playing
+         * because vendor MediaCodec copy buffers use tiled/stride-padded YUV formats.
+         * In `AUTO` mode on TV, we default to zero-copy `hwdec=mediacodec` + `vo=gpu` +
+         * `gpu-dumb-mode=yes` (preserving full libass subtitle rendering), while also offering
+         * direct `vo=mediacodec_embed` (identical zero-copy Surface path to ExoPlayer).
+         */
+        internal fun resolveVideoPipeline(
+            settings: MpvSettings,
+            isTv: Boolean,
+            customVoOverride: String? = null,
+        ): MpvVideoPipeline {
+            val effectiveVo = customVoOverride?.takeIf { it in ALLOWED_ANDROID_VOS } ?: when (settings.videoOutput) {
+                MpvVideoOutput.AUTO -> "gpu"
+                MpvVideoOutput.GPU_COMPAT -> "gpu"
+                MpvVideoOutput.GPU -> "gpu"
+                MpvVideoOutput.GPU_NEXT -> "gpu-next"
+                MpvVideoOutput.MEDIACODEC_EMBED -> "mediacodec_embed"
+            }
+            val effectiveGpuDumbMode = when {
+                effectiveVo != "gpu" -> false
+                settings.videoOutput == MpvVideoOutput.GPU_COMPAT -> true
+                settings.videoOutput == MpvVideoOutput.AUTO && isTv -> true
+                else -> false
+            }
+            val effectiveHwdec = when {
+                effectiveVo == "mediacodec_embed" -> "mediacodec"
+                settings.hwdecMode == MpvHwDecMode.AUTO_SAFE && isTv -> "mediacodec"
+                else -> settings.hwdecMode.mpvValue
+            }
+            val effectiveHwdecCodecs = if (effectiveVo == "mediacodec_embed") {
+                "all"
+            } else {
+                "h264,hevc,mpeg4,mpeg2video,vp8,vp9,av1"
+            }
+            return MpvVideoPipeline(
+                vo = effectiveVo,
+                hwdec = effectiveHwdec,
+                gpuDumbMode = effectiveGpuDumbMode,
+                hwdecCodecs = effectiveHwdecCodecs,
+            )
+        }
+
+        /**
+         * Extracts an explicit top-level `vo=...` directive from user `mpv.conf` if it names
+         * a supported Android video output (`gpu`, `gpu-next`, `mediacodec_embed`).
+         */
+        internal fun extractCustomVoOverride(raw: String): String? {
+            if (raw.isBlank()) return null
+            var inProfileSection = false
+            var found: String? = null
+            for (rawLine in raw.lineSequence()) {
+                val stripped = stripInlineComment(rawLine).trim()
+                if (stripped.isEmpty()) continue
+                if (stripped.startsWith("[") && stripped.endsWith("]")) {
+                    val section = stripped.substring(1, stripped.length - 1).trim()
+                    inProfileSection = !section.equals("default", ignoreCase = true)
+                    continue
+                }
+                if (inProfileSection) continue
+                val eq = stripped.indexOf('=')
+                if (eq <= 0) continue
+                val key = stripped.substring(0, eq).trim().removePrefix("--").lowercase()
+                if (key == "vo") {
+                    val value = stripped.substring(eq + 1).trim().trim('"').lowercase()
+                    if (value in ALLOWED_ANDROID_VOS) {
+                        found = value
+                    }
+                }
+            }
+            return found
+        }
 
         /**
          * Parses top-level `key=value` directives from a user-authored `mpv.conf`.

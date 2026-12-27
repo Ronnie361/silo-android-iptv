@@ -27,6 +27,19 @@ enum class MpvHwDecMode(val label: String, val mpvValue: String) {
     }
 }
 
+enum class MpvVideoOutput(val label: String, val mpvVo: String) {
+    AUTO("Auto (TV Safe / Phone GPU)", "gpu"),
+    GPU_COMPAT("GPU Compat (No FBO)", "gpu"),
+    MEDIACODEC_EMBED("MediaCodec Direct (Zero-Copy)", "mediacodec_embed"),
+    GPU("GPU (OpenGL ES)", "gpu"),
+    GPU_NEXT("GPU Next (libplacebo)", "gpu-next");
+
+    companion object {
+        fun fromName(raw: String?): MpvVideoOutput =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: AUTO
+    }
+}
+
 enum class MpvDeinterlaceMode(val label: String, val mpvValue: String) {
     AUTO("Auto", "auto"),
     ON("Always On", "yes"),
@@ -42,6 +55,7 @@ data class MpvSettings(
     val vodUseMpv: Boolean = false,
     val iptvUseMpv: Boolean = false,
     val hwdecMode: MpvHwDecMode = MpvHwDecMode.AUTO_SAFE,
+    val videoOutput: MpvVideoOutput = MpvVideoOutput.AUTO,
     val deinterlaceMode: MpvDeinterlaceMode = MpvDeinterlaceMode.AUTO,
     val backBufferMb: Int = 64,
     val audioPassthrough: Boolean = false,
@@ -57,6 +71,7 @@ class MpvSettingsStore(private val context: Context) {
         val VOD_USE_MPV = booleanPreferencesKey("vod_use_mpv")
         val IPTV_USE_MPV = booleanPreferencesKey("iptv_use_mpv")
         val HWDEC_MODE = stringPreferencesKey("hwdec_mode")
+        val VIDEO_OUTPUT = stringPreferencesKey("video_output")
         val DEINTERLACE_MODE = stringPreferencesKey("deinterlace_mode")
         val BACK_BUFFER_MB = intPreferencesKey("back_buffer_mb")
         val AUDIO_PASSTHROUGH = booleanPreferencesKey("audio_passthrough")
@@ -68,6 +83,7 @@ class MpvSettingsStore(private val context: Context) {
             vodUseMpv = prefs[Keys.VOD_USE_MPV] ?: false,
             iptvUseMpv = prefs[Keys.IPTV_USE_MPV] ?: false,
             hwdecMode = MpvHwDecMode.fromName(prefs[Keys.HWDEC_MODE]),
+            videoOutput = MpvVideoOutput.fromName(prefs[Keys.VIDEO_OUTPUT]),
             deinterlaceMode = MpvDeinterlaceMode.fromName(prefs[Keys.DEINTERLACE_MODE]),
             backBufferMb = (prefs[Keys.BACK_BUFFER_MB] ?: 64).coerceIn(MIN_BACK_BUFFER_MB, MAX_BACK_BUFFER_MB),
             audioPassthrough = prefs[Keys.AUDIO_PASSTHROUGH] ?: false,
@@ -87,6 +103,10 @@ class MpvSettingsStore(private val context: Context) {
 
     suspend fun setHwdecMode(mode: MpvHwDecMode) {
         context.mpvSettingsDataStore.edit { it[Keys.HWDEC_MODE] = mode.name }
+    }
+
+    suspend fun setVideoOutput(output: MpvVideoOutput) {
+        context.mpvSettingsDataStore.edit { it[Keys.VIDEO_OUTPUT] = output.name }
     }
 
     suspend fun setDeinterlaceMode(mode: MpvDeinterlaceMode) {

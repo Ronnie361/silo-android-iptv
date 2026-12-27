@@ -1681,9 +1681,12 @@ fun TvMainShell(
                 shellComposable(TvMainRoute.Iptv.route) { // IPTV-HOOK: Live TV destination
                     org.siloserver.silo.tv.iptv.IptvTvRootScreen(
                         contentTopInset = TvTopMenuLayout.contentTopInset,
+                        focusRequest = contentFocusRequest,
+                        onInitialContentFocus = { focusState.closeProfileMenuForContent() },
                         onRequestTopMenuFocus = {
                             focusState.requestMenuFocus(TvTopMenuPanel.Root(TvRootDestination.Iptv))
                         },
+                        onContentUpFallbackChanged = onContentUpFallback,
                         onFullScreenPlayerChanged = { full -> iptvFullScreenPlayer = full },
                     )
                 }

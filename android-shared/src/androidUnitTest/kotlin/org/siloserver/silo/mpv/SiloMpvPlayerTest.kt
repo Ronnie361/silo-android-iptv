@@ -212,4 +212,35 @@ class SiloMpvPlayerTest {
         assertEquals("1", mapped.textIdMap["3"])
         assertEquals("2", mapped.textIdMap["4"])
     }
+
+    @Test
+    fun `resolveVideoPipeline defaults Android TV to zero-copy mediacodec with gpu-dumb-mode`() {
+        val defaults = MpvSettings()
+        val tvPipe = SiloMpvPlayer.resolveVideoPipeline(defaults, isTv = true)
+        assertEquals("gpu", tvPipe.vo)
+        assertEquals("mediacodec", tvPipe.hwdec)
+        assertTrue(tvPipe.gpuDumbMode)
+
+        val phonePipe = SiloMpvPlayer.resolveVideoPipeline(defaults, isTv = false)
+        assertEquals("gpu", phonePipe.vo)
+        assertEquals("mediacodec-copy", phonePipe.hwdec)
+        assertFalse(phonePipe.gpuDumbMode)
+
+        val embedPipe = SiloMpvPlayer.resolveVideoPipeline(
+            defaults.copy(videoOutput = MpvVideoOutput.MEDIACODEC_EMBED, hwdecMode = MpvHwDecMode.SOFTWARE),
+            isTv = true,
+        )
+        assertEquals("mediacodec_embed", embedPipe.vo)
+        assertEquals("mediacodec", embedPipe.hwdec)
+        assertFalse(embedPipe.gpuDumbMode)
+        assertEquals("all", embedPipe.hwdecCodecs)
+
+        val customPipe = SiloMpvPlayer.resolveVideoPipeline(
+            defaults,
+            isTv = true,
+            customVoOverride = SiloMpvPlayer.extractCustomVoOverride("vo=mediacodec_embed\n# comment\n[other]\nvo=gpu-next"),
+        )
+        assertEquals("mediacodec_embed", customPipe.vo)
+        assertEquals("mediacodec", customPipe.hwdec)
+    }
 }
