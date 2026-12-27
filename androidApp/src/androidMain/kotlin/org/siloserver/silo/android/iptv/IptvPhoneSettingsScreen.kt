@@ -50,11 +50,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
-import org.koin.compose.koinInject
-import org.siloserver.silo.mpv.MpvDeinterlaceMode
-import org.siloserver.silo.mpv.MpvHwDecMode
-import org.siloserver.silo.mpv.MpvSettings
-import org.siloserver.silo.mpv.MpvSettingsStore
 import org.siloserver.silo.iptv.IptvAccountType
 import org.siloserver.silo.iptv.IptvBufferSize
 import org.siloserver.silo.iptv.IptvChannel
@@ -77,8 +72,6 @@ fun IptvPhoneSettingsScreen(
     BackHandler(onBack = onBack)
     val scope = rememberCoroutineScope()
     val settingsStore = viewModel.repository.settingsStore
-    val mpvSettingsStore: MpvSettingsStore = koinInject()
-    val mpvSettings by mpvSettingsStore.settings.collectAsState(initial = MpvSettings())
     var addFormMode by remember { mutableStateOf<IptvAccountType?>(null) }
 
     Column(
@@ -220,31 +213,6 @@ fun IptvPhoneSettingsScreen(
                                 scope.launch { settingsStore.setBufferSize(next) }
                             },
                         )
-                        PhoneToggleItem(
-                            title = "Use MPV engine (libmpv) for Live TV",
-                            checked = mpvSettings.iptvUseMpv,
-                            onChange = { scope.launch { mpvSettingsStore.setIptvUseMpv(it) } },
-                        )
-                        if (mpvSettings.iptvUseMpv) {
-                            PhoneClickItem(
-                                title = "MPV Hardware Decoding",
-                                value = mpvSettings.hwdecMode.label,
-                                onClick = {
-                                    val all = MpvHwDecMode.entries
-                                    val next = all[(all.indexOf(mpvSettings.hwdecMode) + 1) % all.size]
-                                    scope.launch { mpvSettingsStore.setHwdecMode(next) }
-                                },
-                            )
-                            PhoneClickItem(
-                                title = "MPV Deinterlacing",
-                                value = mpvSettings.deinterlaceMode.label,
-                                onClick = {
-                                    val all = MpvDeinterlaceMode.entries
-                                    val next = all[(all.indexOf(mpvSettings.deinterlaceMode) + 1) % all.size]
-                                    scope.launch { mpvSettingsStore.setDeinterlaceMode(next) }
-                                },
-                            )
-                        }
                         PhoneToggleItem(
                             title = "Auto-reconnect on drop",
                             checked = state.settings.autoReconnect,

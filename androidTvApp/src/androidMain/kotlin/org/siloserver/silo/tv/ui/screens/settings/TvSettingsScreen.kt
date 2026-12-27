@@ -1668,9 +1668,9 @@ private fun TvPlaybackSettingsPane(
                 )
             }
         }
-        // IPTV-HOOK: Optional built-in libmpv engine for Silo VOD & Live TV
+        // IPTV-HOOK: Configurable ExoPlayer rewind back-buffer (up to 512 MB)
         item {
-            TvMpvPlayerEngineGroup()
+            TvExoBackBufferGroup()
         }
         if (state.hasPlaybackOverrides) {
             item {

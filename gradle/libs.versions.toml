@@ -44,8 +44,6 @@ androidx-mediarouter = "1.9.1"
 androidx-window = "1.5.1"
 # Silo Direct bundle, from its GitHub release (settings.gradle.kts).
 silo-direct = "0.1.1"
-# IPTV-HOOK: libmpv Android AAR (arm64-v8a, armeabi-v7a, x86, x86_64) for optional MPV engine.
-libmpv = "1.1.0"
 
 [libraries]
 # BouncyCastle — TLS-PSK server for the LAN companion-pairing receiver
@@ -164,8 +162,6 @@ androidx-window = { module = "androidx.window:window", version.ref = "androidx-w
 # Kotlin's SiloDirectClient). Resolved only from the SiloDirect repository in
 # settings.gradle.kts: the files of the silo-direct GitHub release.
 silo-direct = { module = "org.siloserver:direct-android", version.ref = "silo-direct" }
-# IPTV-HOOK: libmpv native player engine for VOD & Live TV.
-libmpv = { module = "dev.jdtech.mpv:libmpv", version.ref = "libmpv" }
 
 [plugins]
 kotlin-serialization = { id = "org.jetbrains.kotlin.plugin.serialization", version.ref = "kotlin" }

@@ -133,6 +133,7 @@ class IptvGuideViewModel(
     val programsByChannelKey: StateFlow<Map<String, List<IptvProgram>>> = _programs.asStateFlow()
 
     private var heroDebounceJob: Job? = null
+    private var categoryPreviewJob: Job? = null
     private var shortEpgDebounceJob: Job? = null
     private var programsLoadJob: Job? = null
     private var searchJob: Job? = null
@@ -464,10 +465,32 @@ class IptvGuideViewModel(
     }
 
     fun selectCategory(categoryId: String) {
+        categoryPreviewJob?.cancel()
         if (_selectedCategoryId.value == categoryId) return
         _selectedCategoryId.value = categoryId
         lastLoadedRangeKey = null
         _rawHero.value = IptvGuideHero()
+    }
+
+    /**
+     * Debounced category selection for TV D-pad sidebar scrolling so rapidly
+     * arrowing across hundreds of groups never triggers EPG SQLite queries or
+     * full grid recompositions on intermediate categories.
+     */
+    fun selectCategoryDebounced(categoryId: String, delayMs: Long = 220L) {
+        if (_selectedCategoryId.value == categoryId) {
+            categoryPreviewJob?.cancel()
+            return
+        }
+        categoryPreviewJob?.cancel()
+        categoryPreviewJob = viewModelScope.launch {
+            delay(delayMs)
+            if (_selectedCategoryId.value != categoryId) {
+                _selectedCategoryId.value = categoryId
+                lastLoadedRangeKey = null
+                _rawHero.value = IptvGuideHero()
+            }
+        }
     }
 
     fun setMode(mode: IptvGuideMode) {

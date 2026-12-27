@@ -68,9 +68,6 @@ import org.siloserver.silo.common.player.subtitle.StreamingWebvttExtractor
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.runBlocking
-import org.siloserver.silo.mpv.MpvSettings
-import org.siloserver.silo.mpv.SiloMpvPlayer
 import org.siloserver.silo.common.player.video.SiloMediaCodecVideoRenderer
 import org.siloserver.silo.libass.LibassBridge
 import org.siloserver.silo.model.playback.AudioPassthroughCapabilities
@@ -578,7 +575,10 @@ class SiloPlayerFactory(
         // bounded by the device's memory budget in SiloLoadControl; the gap
         // between min and max is fixed so the connection is never idle long
         // enough for an upstream proxy to close it.
-        val loadControl = SiloLoadControl(bufferPolicy)
+        val loadControl = SiloLoadControl(
+            policy = bufferPolicy,
+            requestedBackBufferMbProvider = ExoBackBufferStore::cachedBackBufferMb,
+        )
 
         val builder = ExoPlayer.Builder(context, renderersFactory)
             .setTrackSelector(trackSelector)
@@ -624,63 +624,6 @@ class SiloPlayerFactory(
             libassBridge.initialize(player)
             player.addListener(loadControl.playingListener)
         }
-    }
-
-    // IPTV-HOOK: Create an optional libmpv-backed Media3 Player for Silo VOD
-    // sharing the exact same Silo auth/header resolution as ExoPlayer.
-    fun createMpvPlayer(settingsProvider: () -> MpvSettings): SiloMpvPlayer =
-        SiloMpvPlayer(
-            context = context,
-            settingsProvider = settingsProvider,
-            httpHeadersResolver = ::resolveHttpHeadersForMpv,
-            onAuthRefreshNeeded = {
-                runCatching {
-                    runBlocking {
-                        val snap = mediaAuthSession.snapshot()
-                        mediaAuthSession.refreshIfStale(snap)
-                    }
-                }.getOrDefault(false)
-            },
-            sidecarFetcher = ::fetchSidecarBytesForMpv,
-            isLiveOptimized = false,
-            handleAudioFocus = true,
-            seekBackIncrementMs = 10_000L,
-            seekForwardIncrementMs = 30_000L,
-        )
-
-    private fun fetchSidecarBytesForMpv(uri: android.net.Uri): ByteArray? {
-        val dataSource = sidecarDataSourceFactory.createDataSource()
-        return try {
-            dataSource.open(androidx.media3.datasource.DataSpec(uri))
-            val out = java.io.ByteArrayOutputStream()
-            val buf = ByteArray(16 * 1024)
-            while (true) {
-                val read = dataSource.read(buf, 0, buf.size)
-                if (read == C.RESULT_END_OF_INPUT || read < 0) break
-                if (read > 0) out.write(buf, 0, read)
-            }
-            out.toByteArray().takeIf { it.isNotEmpty() }
-        } catch (_: Throwable) {
-            null
-        } finally {
-            runCatching { dataSource.close() }
-        }
-    }
-
-    private fun resolveHttpHeadersForMpv(uri: android.net.Uri): Map<String, String> {
-        val scheme = uri.scheme?.lowercase()
-        if (scheme != "http" && scheme != "https") return emptyMap()
-        val snapshot = runCatching { runBlocking { mediaAuthSession.snapshot() } }.getOrNull()
-        val explicit = requestHeadersFor(uri)
-        if (snapshot == null) return explicit
-        return authenticatedHeadersFor(
-            serverUrl = snapshot.serverUrl,
-            requestUrl = uri.toString(),
-            sessionHeaders = snapshot.asRequestHeaders(),
-            explicitHeaders = explicit,
-            authorizedOrigin = authorizedMediaOrigin,
-            sessionScope = snapshot.authScope,
-        )
     }
 
     /** Releases the player first so render/loader threads stop before native libass teardown. */

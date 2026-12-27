@@ -1,9 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools">
-
-    <!-- IPTV-HOOK: libmpv targets API 26+; runtime-gated to API 26+ with ExoPlayer fallback on API 24-25. -->
-    <uses-sdk tools:overrideLibrary="dev.jdtech.mpv" />
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!-- Phone and TV share one Play listing under the same applicationId.
          Requiring a touchscreen excludes this build from Android TV devices
@@ -43,6 +39,7 @@
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
+        android:largeHeap="true"
         android:supportsRtl="true"
         android:theme="@style/Theme.Silo"
         android:enableOnBackInvokedCallback="true"

@@ -196,7 +196,6 @@ import org.siloserver.silo.common.player.subtitlesForVideoMediaMount
 import org.siloserver.silo.common.player.mediaMountKey
 import org.siloserver.silo.common.player.mountedPlaybackKey
 import org.siloserver.silo.common.player.updatedVideoDecoderCounters
-import org.siloserver.silo.common.player.currentSiloMountToken
 import org.siloserver.silo.common.player.renderedVideoFrames
 import org.siloserver.silo.common.player.VideoPlaybackAnalyticsListener
 import org.siloserver.silo.common.player.videoMountToken
@@ -2010,44 +2009,7 @@ fun TvPlayerScreen(
     // callback carries the immutable mount token of the item that produced it.
     DisposableEffect(sessionPlayer) {
         val player = sessionPlayer as? ExoPlayer
-        val nonExoPlayer = sessionPlayer.takeIf { it != null && it !is ExoPlayer }
-        if (player == null && nonExoPlayer != null) {
-            // IPTV-HOOK: SiloMpvPlayer is a Media3 Player (not ExoPlayer), so listen via
-            // Player.Listener to clear awaitingFirstFrame (showing TV controls) and report errors.
-            fun reportMpvFirstFrame() {
-                val mountToken = nonExoPlayer.currentSiloMountToken()
-                    ?: viewModel.uiState.value.transportMountNonce
-                if (mountToken != viewModel.uiState.value.transportMountNonce) return
-                pictureShown = true
-                startupStallDetector.onFirstFrameRendered()
-                postResumeStallDetector.onFirstFrameRendered()
-                viewModel.onFirstVideoFrameRendered(mountToken, nonExoPlayer.renderedVideoFrames())
-            }
-            val mpvListener = object : Player.Listener {
-                override fun onRenderedFirstFrame() = reportMpvFirstFrame()
-                override fun onPlaybackStateChanged(playbackState: Int) {
-                    if (playbackState == Player.STATE_READY) reportMpvFirstFrame()
-                }
-                override fun onIsPlayingChanged(isPlaying: Boolean) {
-                    if (isPlaying) reportMpvFirstFrame()
-                }
-                override fun onPlayerError(error: PlaybackException) {
-                    val mountToken = nonExoPlayer.currentSiloMountToken()
-                        ?: viewModel.uiState.value.transportMountNonce
-                    viewModel.onPlayerError(
-                        error,
-                        servicePlayer = nonExoPlayer,
-                        transportMountNonce = mountToken,
-                        videoTransformStuckAtStartup = false,
-                    )
-                }
-            }
-            nonExoPlayer.addListener(mpvListener)
-            if (nonExoPlayer.playbackState == Player.STATE_READY || nonExoPlayer.isPlaying) {
-                reportMpvFirstFrame()
-            }
-            onDispose { nonExoPlayer.removeListener(mpvListener) }
-        } else if (player == null) {
+        if (player == null) {
             onDispose { }
         } else {
             val preflight = PlaybackPreflightListener(

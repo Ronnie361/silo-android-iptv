@@ -20,6 +20,10 @@ data class PlaybackBufferPolicy(
     val prioritizeTimeOverSizeThresholds: Boolean,
     /** Process ART heap limit in bytes, or 0 when unknown. Used for Dolby Vision heap reserve. */
     val heapLimitBytes: Long = 0L,
+    /** Total physical RAM in bytes, or 0 when unknown. Used to bound manual back-buffer sizing. */
+    val totalRamBytes: Long = 0L,
+    /** Whether ActivityManager reports this device as low-RAM. */
+    val isLowRamDevice: Boolean = false,
 ) {
     init {
         require(maxBufferMs - minBufferMs == MAX_LOAD_IDLE_MS) {
@@ -107,6 +111,8 @@ data class PlaybackBufferPolicy(
                 targetBufferBytes = memoryBudgetBytes(deviceProfile),
                 prioritizeTimeOverSizeThresholds = false,
                 heapLimitBytes = deviceProfile.heapLimitMb.toLong().coerceAtLeast(0L) * MIB,
+                totalRamBytes = deviceProfile.totalRamBytes,
+                isLowRamDevice = deviceProfile.isLowRamDevice,
             )
         }
 

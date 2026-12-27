@@ -44,6 +44,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
+import org.siloserver.silo.common.player.ExoBackBufferStore
+import org.siloserver.silo.common.player.computeManualBackBufferDurationMs
 import org.siloserver.silo.iptv.IptvBufferSize
 import org.siloserver.silo.iptv.IptvChannel
 import org.siloserver.silo.iptv.IptvPlaybackStats
@@ -51,9 +53,6 @@ import org.siloserver.silo.iptv.IptvProgram
 import org.siloserver.silo.iptv.IptvStreamFormat
 import org.siloserver.silo.iptv.repository.IptvRepository
 import org.siloserver.silo.iptv.repository.ResolvedStreamRequest
-import org.siloserver.silo.mpv.MpvSettings
-import org.siloserver.silo.mpv.MpvSettingsStore
-import org.siloserver.silo.mpv.SiloMpvPlayer
 import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -109,7 +108,6 @@ data class IptvPlayerUiState(
     val errorMessage: String? = null,
     val stats: IptvPlaybackStats = IptvPlaybackStats(),
     val playerGeneration: Int = 0,
-    val isUsingMpv: Boolean = false,
 )
 
 /**
@@ -125,7 +123,7 @@ data class IptvPlayerUiState(
 class IptvPlayerController(
     private val context: Context,
     private val repository: IptvRepository,
-    private val mpvSettingsStore: MpvSettingsStore,
+    private val backBufferStore: ExoBackBufferStore,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -139,11 +137,10 @@ class IptvPlayerController(
     private val bandwidthMeter = DefaultBandwidthMeter.Builder(context.applicationContext).build()
     private val trackSelector = DefaultTrackSelector(context.applicationContext)
 
-    @Volatile private var latestMpvSettings: MpvSettings = MpvSettings()
-    private var activeEngineIsMpv: Boolean = false
-    private var _player: Player? = null
+    private var lastBackBufferMb: Int = ExoBackBufferStore.AUTO_BACK_BUFFER_MB
+    private var _player: ExoPlayer? = null
     val player: Player
-        get() = _player ?: buildPlayer(IptvBufferSize.NORMAL, useMpv = latestMpvSettings.iptvUseMpv).also {
+        get() = _player ?: buildPlayer(IptvBufferSize.NORMAL, ExoBackBufferStore.cachedBackBufferMb()).also {
             _player = it
         }
 
@@ -176,33 +173,41 @@ class IptvPlayerController(
     private var audioBitrateLabel: String? = null
     private var lastBufferSize: IptvBufferSize = IptvBufferSize.NORMAL
 
-    private fun buildPlayer(bufferSize: IptvBufferSize, useMpv: Boolean): Player {
+    private fun buildPlayer(bufferSize: IptvBufferSize, requestedBackBufferMb: Int): ExoPlayer {
         lastBufferSize = bufferSize
-        activeEngineIsMpv = useMpv
-        if (useMpv) {
-            return SiloMpvPlayer(
-                context = context.applicationContext,
-                settingsProvider = { latestMpvSettings },
-                httpHeadersResolver = { currentStreamRequest?.headers.orEmpty() },
-                isLiveOptimized = true,
-                handleAudioFocus = true,
-            ).also { mpvPlayer ->
-                mpvPlayer.addListener(playerListener)
-            }
-        }
+        lastBackBufferMb = requestedBackBufferMb
         val renderersFactory = DefaultRenderersFactory(context.applicationContext)
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
             .setEnableDecoderFallback(true)
 
-        val loadControl = DefaultLoadControl.Builder()
+        val safeMaxMb = backBufferStore.deviceSafeMaxBackBufferMb()
+        val effectiveBackMb = if (requestedBackBufferMb > 0) {
+            requestedBackBufferMb.coerceAtMost(safeMaxMb)
+        } else {
+            0
+        }
+        val backDurationMs = if (effectiveBackMb > 0) {
+            // Convert MB to duration at ~8 Mbps live bitrate (clamped to 30s..10m)
+            computeManualBackBufferDurationMs(effectiveBackMb * 1024 * 1024, 8_000_000L)
+                .coerceIn(30_000, 600_000)
+        } else {
+            30_000
+        }
+        val loadControlBuilder = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
                 bufferSize.minBufferMs,
                 bufferSize.maxBufferMs,
                 bufferSize.playbackStartMs,
                 bufferSize.rebufferMs,
             )
-            .setBackBuffer(30_000, true)
-            .build()
+            .setBackBuffer(backDurationMs, true)
+        if (effectiveBackMb > 0) {
+            val targetBytes = ((effectiveBackMb + 32).toLong() * 1024L * 1024L)
+                .coerceAtMost(Int.MAX_VALUE.toLong())
+                .toInt()
+            loadControlBuilder.setTargetBufferBytes(targetBytes)
+        }
+        val loadControl = loadControlBuilder.build()
 
         val audioAttributes = AudioAttributes.Builder()
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
@@ -222,21 +227,19 @@ class IptvPlayerController(
             }
     }
 
-    private fun ensurePlayerForSettings(bufferSize: IptvBufferSize, mpvSettings: MpvSettings): Player {
-        latestMpvSettings = mpvSettings
-        val useMpv = mpvSettings.iptvUseMpv && SiloMpvPlayer.isSupportedOnDevice()
+    private fun ensurePlayerForSettings(bufferSize: IptvBufferSize, requestedBackBufferMb: Int): ExoPlayer {
         val existing = _player
-        if (existing != null && activeEngineIsMpv == useMpv && (useMpv || lastBufferSize == bufferSize)) {
+        if (existing != null && lastBufferSize == bufferSize && lastBackBufferMb == requestedBackBufferMb) {
             return existing
         }
         existing?.let {
             it.removeListener(playerListener)
-            if (it is ExoPlayer) it.removeAnalyticsListener(analyticsListener)
+            it.removeAnalyticsListener(analyticsListener)
             it.release()
         }
-        val created = buildPlayer(bufferSize, useMpv)
+        val created = buildPlayer(bufferSize, requestedBackBufferMb)
         _player = created
-        _state.update { it.copy(playerGeneration = it.playerGeneration + 1, isUsingMpv = useMpv) }
+        _state.update { it.copy(playerGeneration = it.playerGeneration + 1) }
         return created
     }
 
@@ -269,7 +272,7 @@ class IptvPlayerController(
             }
 
             val settings = repository.settingsStore.current()
-            val mpvSettings = mpvSettingsStore.current()
+            val backBufferMb = backBufferStore.currentBackBufferMb()
             val req = repository.resolveLiveStream(channel)
             if (req == null) {
                 _state.update {
@@ -280,7 +283,7 @@ class IptvPlayerController(
                 }
                 return@launch
             }
-            mountStream(channel, req, settings.bufferSize, mpvSettings)
+            mountStream(channel, req, settings.bufferSize, backBufferMb)
             repository.markChannelWatched(channel)
             refreshProgramsForChannel(channel)
         }
@@ -316,7 +319,7 @@ class IptvPlayerController(
             }
 
             val settings = repository.settingsStore.current()
-            val mpvSettings = mpvSettingsStore.current()
+            val backBufferMb = backBufferStore.currentBackBufferMb()
             val req = repository.resolveCatchUpStream(channel, program)
             if (req == null) {
                 _state.update {
@@ -327,7 +330,7 @@ class IptvPlayerController(
                 }
                 return@launch
             }
-            mountStream(channel, req, settings.bufferSize, mpvSettings)
+            mountStream(channel, req, settings.bufferSize, backBufferMb)
         }
     }
 
@@ -335,9 +338,9 @@ class IptvPlayerController(
         channel: IptvChannel,
         req: ResolvedStreamRequest,
         bufferSize: IptvBufferSize,
-        mpvSettings: MpvSettings = latestMpvSettings,
+        requestedBackBufferMb: Int = lastBackBufferMb,
     ) {
-        val p = ensurePlayerForSettings(bufferSize, mpvSettings)
+        val p = ensurePlayerForSettings(bufferSize, requestedBackBufferMb)
         // Strictly release the prior stream before opening the next (max_connections hygiene).
         p.stop()
         p.clearMediaItems()
@@ -355,34 +358,30 @@ class IptvPlayerController(
             }
             .build()
 
-        if (p is ExoPlayer) {
-            val httpFactory = OkHttpDataSource.Factory(okHttpClient)
-                .setDefaultRequestProperties(req.headers)
+        val httpFactory = OkHttpDataSource.Factory(okHttpClient)
+            .setDefaultRequestProperties(req.headers)
 
-            val mediaSource = if (req.url.contains(".m3u8", ignoreCase = true)) {
-                val hlsExtractors = DefaultHlsExtractorFactory(
+        val mediaSource = if (req.url.contains(".m3u8", ignoreCase = true)) {
+            val hlsExtractors = DefaultHlsExtractorFactory(
+                DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS or
+                    DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES,
+                true,
+            )
+            HlsMediaSource.Factory(httpFactory)
+                .setExtractorFactory(hlsExtractors)
+                .setAllowChunklessPreparation(true)
+                .createMediaSource(mediaItem)
+        } else {
+            val extractors = DefaultExtractorsFactory()
+                .setTsExtractorFlags(
                     DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS or
                         DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES,
-                    true,
                 )
-                HlsMediaSource.Factory(httpFactory)
-                    .setExtractorFactory(hlsExtractors)
-                    .setAllowChunklessPreparation(true)
-                    .createMediaSource(mediaItem)
-            } else {
-                val extractors = DefaultExtractorsFactory()
-                    .setTsExtractorFlags(
-                        DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS or
-                            DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES,
-                    )
-                    .setTsExtractorTimestampSearchBytes(1500 * TsExtractor.TS_PACKET_SIZE)
-                ProgressiveMediaSource.Factory(httpFactory, extractors)
-                    .createMediaSource(mediaItem)
-            }
-            p.setMediaSource(mediaSource)
-        } else {
-            p.setMediaItem(mediaItem)
+                .setTsExtractorTimestampSearchBytes(1500 * TsExtractor.TS_PACKET_SIZE)
+            ProgressiveMediaSource.Factory(httpFactory, extractors)
+                .createMediaSource(mediaItem)
         }
+        p.setMediaSource(mediaSource)
 
         p.playWhenReady = true
         p.prepare()
@@ -595,26 +594,9 @@ class IptvPlayerController(
             return
         }
 
-        val mpvSnap = (exo as? SiloMpvPlayer)?.readTelemetry()
-        if (mpvSnap != null) {
-            mpvSnap.videoCodec?.let { videoCodecName = it.uppercase(Locale.US) }
-            videoDecoderName = "MPV (${mpvSnap.hwdec ?: "sw"})"
-            if (mpvSnap.width > 0 && mpvSnap.height > 0) {
-                videoResolution = "${mpvSnap.width}×${mpvSnap.height}"
-            }
-            if (mpvSnap.fps > 1f) videoFps = mpvSnap.fps
-            mpvSnap.audioCodec?.let { audioCodecName = it.uppercase(Locale.US) }
-            if (mpvSnap.audioChannels > 0) audioChannelsLabel = formatChannelsShort(mpvSnap.audioChannels)
-            if (mpvSnap.audioSampleRate > 0) audioSampleRateLabel = "${mpvSnap.audioSampleRate / 1000} kHz"
-            mpvSnap.audioBitrateBps?.let { audioBitrateLabel = "${(it / 1000.0).roundToInt()} kbps" }
-            droppedFramesCounter.set(mpvSnap.droppedFrames)
-        }
-
         val bytesInSec = intervalBytes.getAndSet(0L)
         val measuredMbps = (bytesInSec * 8.0) / 1_000_000.0
-        val mpvMbps = mpvSnap?.videoBitrateBps?.let { it / 1_000_000.0 } ?: 0.0
         val sampleMbps = when {
-            mpvMbps > 0.05 -> mpvMbps
             measuredMbps > 0.05 -> measuredMbps
             else -> {
                 val est = bandwidthMeter.bitrateEstimate
@@ -632,7 +614,7 @@ class IptvPlayerController(
         val low = history.minOrNull()
 
         val bufferedMs = (exo.bufferedPosition - exo.currentPosition).coerceAtLeast(0L)
-        val bufferSec = mpvSnap?.forwardCacheSec ?: (bufferedMs / 1000.0)
+        val bufferSec = bufferedMs / 1000.0
         val liveOffsetMs = exo.currentLiveOffset.takeIf { it != C.TIME_UNSET && it >= 0L } ?: 0L
         val isAtEdge = if (_state.value.isLiveMode) liveOffsetMs < 8_000L else false
         val playheadClock = if (_state.value.isLiveMode) {

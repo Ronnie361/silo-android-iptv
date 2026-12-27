@@ -212,10 +212,6 @@ android {
         }
     }
     packaging {
-        jniLibs {
-            // IPTV-HOOK: libmpv and libass both bundle libc++_shared.so
-            pickFirsts += "**/libc++_shared.so"
-        }
         resources {
             // BouncyCastle (bcprov/bctls/bcutil) + jspecify each ship this OSGi
             // multi-release stub; drop the duplicates so the APK packages.

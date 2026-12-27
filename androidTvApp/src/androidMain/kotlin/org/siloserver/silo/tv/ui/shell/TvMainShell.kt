@@ -1319,7 +1319,7 @@ fun TvMainShell(
                 .focusGroup()
                 .onPreviewKeyEvent { ev ->
                     when {
-                        ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionUp -> {
+                        ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionUp && !iptvFullScreenPlayer -> {
                             val isRepeat = ev.nativeKeyEvent.repeatCount > 0
                             val contentHandledUp = contentUpFallback?.invoke(isRepeat)
                             if (contentHandledUp != null) {
@@ -1686,7 +1686,6 @@ fun TvMainShell(
                         onRequestTopMenuFocus = {
                             focusState.requestMenuFocus(TvTopMenuPanel.Root(TvRootDestination.Iptv))
                         },
-                        onContentUpFallbackChanged = onContentUpFallback,
                         onFullScreenPlayerChanged = { full -> iptvFullScreenPlayer = full },
                     )
                 }

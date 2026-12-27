@@ -30,7 +30,6 @@ fun IptvTvRootScreen(
     focusRequest: Int = 0,
     onInitialContentFocus: () -> Unit = {},
     onRequestTopMenuFocus: () -> Unit,
-    onContentUpFallbackChanged: ((((Boolean) -> Boolean)?) -> Unit)? = null,
     onFullScreenPlayerChanged: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
@@ -75,8 +74,8 @@ fun IptvTvRootScreen(
                         contentTopInset = contentTopInset,
                         focusRequest = focusRequest + guideReturnNonce,
                         onInitialContentFocus = onInitialContentFocus,
-                        onContentUpFallbackChanged = onContentUpFallbackChanged,
                         onSelectCategory = viewModel::selectCategory,
+                        onPreviewCategory = viewModel::selectCategoryDebounced,
                         onUnlockCategory = viewModel::unlockCategoryWithPin,
                         onSetMode = viewModel::setMode,
                         onHeroFocus = { ch, prog -> viewModel.onHeroFocused(ch, prog) },

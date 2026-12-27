@@ -67,12 +67,6 @@ import androidx.compose.ui.unit.sp
 import androidx.tv.material3.Icon
 import androidx.tv.material3.Text
 import kotlinx.coroutines.launch
-import org.koin.compose.koinInject
-import org.siloserver.silo.mpv.MpvDeinterlaceMode
-import org.siloserver.silo.mpv.MpvHwDecMode
-import org.siloserver.silo.mpv.MpvSettings
-import org.siloserver.silo.mpv.MpvSettingsStore
-import org.siloserver.silo.mpv.MpvVideoOutput
 import org.siloserver.silo.iptv.IptvAccount
 import org.siloserver.silo.iptv.IptvAccountType
 import org.siloserver.silo.iptv.IptvBufferSize
@@ -132,8 +126,6 @@ fun IptvTvSettingsScreen(
 
     val scope = rememberCoroutineScope()
     val settingsStore = viewModel.repository.settingsStore
-    val mpvSettingsStore: MpvSettingsStore = koinInject()
-    val mpvSettings by mpvSettingsStore.settings.collectAsState(initial = MpvSettings())
 
     Column(
         modifier = Modifier
@@ -456,47 +448,6 @@ fun IptvTvSettingsScreen(
                                     subtitle = "Retry automatically if the stream drops",
                                     checked = state.settings.autoReconnect,
                                     onToggle = { scope.launch { settingsStore.setAutoReconnect(it) } },
-                                )
-                            }
-                        }
-
-                        item {
-                            SettingsGroupCaption("PLAYER ENGINE (MPV)")
-                            SettingsCard {
-                                SettingsToggleRow(
-                                    title = "Use MPV engine (libmpv) for Live TV",
-                                    subtitle = "Uses built-in libmpv instead of ExoPlayer for IPTV streams",
-                                    checked = mpvSettings.iptvUseMpv,
-                                    onToggle = { scope.launch { mpvSettingsStore.setIptvUseMpv(it) } },
-                                )
-                                SettingsValueRow(
-                                    title = "MPV Video Output",
-                                    subtitle = "Auto uses TV-safe GPU Compat; try MediaCodec Direct if you see a green screen",
-                                    value = mpvSettings.videoOutput.label,
-                                    onClick = {
-                                        val all = MpvVideoOutput.entries
-                                        val next = all[(all.indexOf(mpvSettings.videoOutput) + 1) % all.size]
-                                        scope.launch { mpvSettingsStore.setVideoOutput(next) }
-                                    },
-                                )
-                                SettingsValueRow(
-                                    title = "MPV Hardware Decoding",
-                                    subtitle = "Auto (Safe) uses zero-copy MediaCodec on TV; Software (CPU) as fallback",
-                                    value = mpvSettings.hwdecMode.label,
-                                    onClick = {
-                                        val all = MpvHwDecMode.entries
-                                        val next = all[(all.indexOf(mpvSettings.hwdecMode) + 1) % all.size]
-                                        scope.launch { mpvSettingsStore.setHwdecMode(next) }
-                                    },
-                                )
-                                SettingsValueRow(
-                                    title = "MPV Deinterlacing",
-                                    value = mpvSettings.deinterlaceMode.label,
-                                    onClick = {
-                                        val all = MpvDeinterlaceMode.entries
-                                        val next = all[(all.indexOf(mpvSettings.deinterlaceMode) + 1) % all.size]
-                                        scope.launch { mpvSettingsStore.setDeinterlaceMode(next) }
-                                    },
                                 )
                             }
                         }

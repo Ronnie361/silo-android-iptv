@@ -9,15 +9,15 @@ import org.siloserver.silo.iptv.db.IptvDatabase
 import org.siloserver.silo.iptv.player.IptvPlayerController
 import org.siloserver.silo.iptv.repository.IptvRepository
 import org.siloserver.silo.iptv.store.IptvSettingsStore
+import org.siloserver.silo.common.player.ExoBackBufferStore
 import org.siloserver.silo.iptv.viewmodel.IptvGuideViewModel
-import org.siloserver.silo.mpv.MpvSettingsStore
 
 /**
- * Isolated Koin DI module for Live TV / IPTV & optional MPV player preferences.
+ * Isolated Koin DI module for Live TV / IPTV & ExoPlayer rewind back-buffer preferences.
  * Wired into both `SiloTvApplication` and `SiloApplication` via a single `// IPTV-HOOK:` line.
  */
 val iptvModule = module {
-    single { MpvSettingsStore(androidContext()) }
+    single(createdAtStart = true) { ExoBackBufferStore(androidContext()) }
     single { IptvDatabase.create(androidContext()) }
     single<IptvCredentialStore> { AndroidIptvCredentialStore(androidContext()) }
     single { IptvSettingsStore(androidContext()) }
@@ -33,7 +33,7 @@ val iptvModule = module {
         IptvPlayerController(
             context = androidContext(),
             repository = get(),
-            mpvSettingsStore = get(),
+            backBufferStore = get(),
         )
     }
     viewModel { IptvGuideViewModel(repository = get()) }

@@ -27,10 +27,6 @@ import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
-import org.siloserver.silo.mpv.MpvSettings
-import org.siloserver.silo.mpv.MpvSettingsStore
-import org.siloserver.silo.mpv.SiloMpvPlayer
 import org.siloserver.silo.common.BuildConfig
 import org.siloserver.silo.common.i18n.AppLocales
 import org.siloserver.silo.common.player.audio.DelayAudioProcessor
@@ -134,8 +130,6 @@ class SiloPlaybackService : MediaSessionService() {
     private val subtitleOffsetHolder: SubtitleOffsetHolder by inject()
     private val libassBridge: LibassBridge by inject()
     private val seekIntervalStore: SeekIntervalStore by inject()
-    // IPTV-HOOK: Optional libmpv player engine preference for Silo VOD
-    private val mpvSettingsStore: MpvSettingsStore by inject()
 
     private var mediaSession: MediaSession? = null
     private var mediaSessionBitmapLoader: SiloMediaSessionBitmapLoader? = null
@@ -143,9 +137,6 @@ class SiloPlaybackService : MediaSessionService() {
     private var positionJob: Job? = null
     private var audioSyncJob: Job? = null
     private var subtitleSyncJob: Job? = null
-    private var mpvEngineJob: Job? = null
-    @Volatile private var latestMpvSettings: MpvSettings = MpvSettings()
-    @Volatile private var activePlayerIsMpv: Boolean = false
     private var subtitleSyncCoordinator: SubtitleSyncReprepareCoordinator? = null
     private var subtitleSyncPlayerListener: Player.Listener? = null
 
@@ -167,9 +158,7 @@ class SiloPlaybackService : MediaSessionService() {
         super.onCreate()
         scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
-        latestMpvSettings = runCatching { runBlocking { mpvSettingsStore.current() } }.getOrDefault(MpvSettings())
-        activePlayerIsMpv = latestMpvSettings.vodUseMpv && SiloMpvPlayer.isSupportedOnDevice()
-        val player = createPlaybackPlayer(useMpv = activePlayerIsMpv)
+        val player = createPlaybackPlayer()
         if (player is ExoPlayer) {
             player.addAnalyticsListener(analyticsListener)
         }
@@ -239,9 +228,7 @@ class SiloPlaybackService : MediaSessionService() {
                     val previous = delayProcessor.getActiveDelayMs()
                     delayProcessor.setDelayMs(delayMs)
                     val p = activePlayer
-                    if (p is SiloMpvPlayer) {
-                        p.setAudioDelayMs(delayMs)
-                    } else if (previous != delayMs && p != null && p.isPlaying) {
+                    if (previous != delayMs && p != null && p.isPlaying) {
                         p.seekTo(p.currentPosition)
                     }
                 }
@@ -272,7 +259,7 @@ class SiloPlaybackService : MediaSessionService() {
             },
             needsCueReparseNow = {
                 val p = activePlayer
-                p != null && p !is SiloMpvPlayer && shouldReprepareForSubtitleSync(
+                p != null && shouldReprepareForSubtitleSync(
                     player = p,
                     libassRenderingSelectedTrack = libassBridge.isRenderingSelectedTrack(),
                 )
@@ -311,61 +298,9 @@ class SiloPlaybackService : MediaSessionService() {
                 .distinctUntilChanged()
                 .collect { offsetMs ->
                     subtitleOffsetHolder.setOffsetMs(offsetMs)
-                    val p = activePlayer
-                    if (p is SiloMpvPlayer) {
-                        p.setSubtitleDelayMs(offsetMs)
-                    } else {
-                        syncCoordinator.onOffsetChanged(offsetMs)
-                    }
+                    syncCoordinator.onOffsetChanged(offsetMs)
                 }
         }
-
-        // IPTV-HOOK: Keep latest MPV settings cached and hot-swap ExoPlayer <-> MPV
-        // live whenever the user toggles "Use MPV for Silo VOD" in Settings.
-        mpvEngineJob = scope.launch {
-            mpvSettingsStore.settings.collect { settings ->
-                latestMpvSettings = settings
-                val wantMpv = settings.vodUseMpv && SiloMpvPlayer.isSupportedOnDevice()
-                if (wantMpv != activePlayerIsMpv) {
-                    swapPlaybackEngine(useMpv = wantMpv)
-                }
-            }
-        }
-    }
-
-    private fun swapPlaybackEngine(useMpv: Boolean) {
-        val oldPlayer = activePlayer
-        val listener = subtitleSyncPlayerListener
-        if (oldPlayer != null) {
-            if (listener != null) oldPlayer.removeListener(listener)
-            if (oldPlayer is ExoPlayer) oldPlayer.removeAnalyticsListener(analyticsListener)
-            runCatching {
-                oldPlayer.playWhenReady = false
-                oldPlayer.stop()
-                oldPlayer.clearMediaItems()
-            }
-            playerFactory.releasePlayer(oldPlayer)
-        }
-        activePlayerIsMpv = useMpv
-        val newPlayer = createPlaybackPlayer(useMpv = useMpv)
-        if (newPlayer is ExoPlayer) {
-            newPlayer.addAnalyticsListener(analyticsListener)
-        }
-        if (listener != null) {
-            newPlayer.addListener(listener)
-        }
-        activePlayer = newPlayer
-        activePlayerHolder.set(newPlayer)
-        val wrapped = SeekIntervalForwardingPlayer(
-            player = newPlayer,
-            audiobookSeek = audiobookSeekRouter::seek,
-            audiobookSkip = audiobookSeekRouter::skip,
-            audiobookSeekTo = audiobookSeekRouter::seekTo,
-            videoSeek = videoSeekRouter::seek,
-            videoSkip = videoSeekRouter::skip,
-        ) { seekIntervalStore.state.value }
-        mediaSession?.player = wrapped
-        android.util.Log.i(TAG, "Swapped VOD playback engine to ${newPlayer::class.java.simpleName}")
     }
 
     /** Skip buttons for a book, labeled with what they do; Media3's own buttons for video. */
@@ -413,12 +348,7 @@ class SiloPlaybackService : MediaSessionService() {
         return PendingIntent.getActivity(this, 0, launch, PendingIntent.FLAG_IMMUTABLE)
     }
 
-    private fun createPlaybackPlayer(useMpv: Boolean = activePlayerIsMpv): Player =
-        if (useMpv) {
-            playerFactory.createMpvPlayer { latestMpvSettings }
-        } else {
-            playerFactory.createPlayer()
-        }
+    private fun createPlaybackPlayer(): Player = playerFactory.createPlayer()
 
     /**
      * Live read of [hasNothingToServe] against the service's current state.
@@ -523,7 +453,6 @@ class SiloPlaybackService : MediaSessionService() {
         positionJob?.cancel()
         audioSyncJob?.cancel()
         subtitleSyncJob?.cancel()
-        mpvEngineJob?.cancel()
         subtitleSyncCoordinator?.cancel()
         subtitleSyncCoordinator = null
         subtitleSyncPlayerListener?.let { listener ->

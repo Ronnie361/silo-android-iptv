@@ -93,8 +93,3 @@ internal fun MediaItem.siloMountInstanceId(): Long? =
  * readings and mismatch reports still match the active mount.
  */
 internal fun Player.currentSiloMountInstanceId(): Long? = currentMediaItem?.siloMountInstanceId()
-
-// IPTV-HOOK: Expose immutable mountToken on any Player (including SiloMpvPlayer) so
-// PlayerScreen & TvPlayerScreen can report first-frame rendered and errors cleanly.
-fun Player.currentSiloMountToken(): Long? =
-    (currentMediaItem?.localConfiguration?.tag as? SiloMediaTransformTag)?.mountToken

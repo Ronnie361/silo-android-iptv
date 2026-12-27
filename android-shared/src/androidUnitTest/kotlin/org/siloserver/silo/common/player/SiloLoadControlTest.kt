@@ -145,4 +145,41 @@ class SiloLoadControlTest {
         assertEquals(30_000, computeBackBufferDurationMs(90_000))
         assertEquals(60_000, computeBackBufferDurationMs(180_000))
     }
+
+    @Test
+    fun `manual ExoPlayer back-buffer allows up to 512 MiB on large-heap devices and clamps safely on small TV boxes`() {
+        val mib = 1024 * 1024
+        // Auto (0 MB) delegates to adaptive duration
+        assertEquals(
+            0,
+            computeSafeManualBackBufferBytes(
+                requestedMb = 0,
+                heapLimitBytes = 1024L * mib,
+                totalRamBytes = 8192L * mib,
+                forwardTargetBytes = 96 * mib,
+            ),
+        )
+        // High-RAM phone with 1 GiB largeHeap requesting 512 MiB -> gets full 512 MiB
+        assertEquals(
+            512 * mib,
+            computeSafeManualBackBufferBytes(
+                requestedMb = 512,
+                heapLimitBytes = 1024L * mib,
+                totalRamBytes = 8192L * mib,
+                forwardTargetBytes = 128 * mib,
+            ),
+        )
+        // 2 GiB Android TV box with 256 MiB heap requesting 512 MiB -> clamped safely below OOM
+        val tvBoxBytes = computeSafeManualBackBufferBytes(
+            requestedMb = 512,
+            heapLimitBytes = 256L * mib,
+            totalRamBytes = 2048L * mib,
+            forwardTargetBytes = 64 * mib,
+        )
+        assertTrue("TV box back-buffer should clamp safely below heap headroom", tvBoxBytes in (64 * mib)..(130 * mib))
+
+        // Duration conversion: 256 MiB at 10 Mbps (~11 Mbps w/ overhead) -> ~190s
+        val durationMs = computeManualBackBufferDurationMs(256 * mib, 10_000_000L)
+        assertTrue("256 MiB at 10 Mbps should yield > 180s instant rewind, was $durationMs", durationMs in 180_000..210_000)
+    }
 }

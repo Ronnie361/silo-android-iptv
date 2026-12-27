@@ -28,6 +28,7 @@ import org.siloserver.silo.player.DolbyVisionDetection
 @UnstableApi
 class SiloLoadControl(
     private val policy: PlaybackBufferPolicy,
+    private val requestedBackBufferMbProvider: () -> Int = { ExoBackBufferStore.AUTO_BACK_BUFFER_MB },
 ) : DefaultLoadControl(
     DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE),
     policy.minBufferMs,
@@ -46,6 +47,10 @@ class SiloLoadControl(
 ) {
     @Volatile private var depthMs: Int = policy.minBufferMs
     @Volatile private var targetBytes: Int = policy.targetBufferBytes
+    @Volatile private var backBufferDurationMs: Int = computeInitialBackBufferDurationMs(
+        requestedMb = requestedBackBufferMbProvider(),
+        policy = policy,
+    )
     private var allocatorBudget = policy.targetBufferBytes
     @Volatile private var isPlaying: Boolean = false
 
@@ -76,12 +81,12 @@ class SiloLoadControl(
     internal fun currentDepthMs(): Int = depthMs
 
     // IPTV-HOOK: Dynamic heap-safe back-buffer so rewinding VOD stays in RAM (zero network wait)
-    // without ever starving forward buffering on high-bitrate 4K remuxes or small-RAM TV boxes.
+    // up to the user-configured MB budget (0 = adaptive up to 60s, or 16–512 MiB clamped to heap).
     override fun getBackBufferDurationUs(playerId: PlayerId): Long =
-        computeBackBufferDurationMs(depthMs) * 1_000L
+        backBufferDurationMs * 1_000L
 
     override fun retainBackBufferFromKeyframe(playerId: PlayerId): Boolean =
-        computeBackBufferDurationMs(depthMs) > 0
+        backBufferDurationMs > 0
 
     /**
      * Keeps loading past the byte target while the player reports playing but
@@ -214,16 +219,37 @@ class SiloLoadControl(
                 unknownBitrateFallbackBytes = fallback,
             )
         depthMs = result.depth.ms
-        targetBytes = result.target.bytes
+        val requestedBackMb = requestedBackBufferMbProvider()
+        val effectiveBackBytes = computeSafeManualBackBufferBytes(
+            requestedMb = requestedBackMb,
+            heapLimitBytes = policy.heapLimitBytes,
+            totalRamBytes = policy.totalRamBytes,
+            forwardTargetBytes = result.target.bytes,
+            isLowRamDevice = policy.isLowRamDevice,
+        )
+        backBufferDurationMs = if (effectiveBackBytes > 0) {
+            computeManualBackBufferDurationMs(
+                backBufferBytes = effectiveBackBytes,
+                selectedBitrateBps = bitrateDecision.bitrateBps,
+            )
+        } else {
+            computeBackBufferDurationMs(result.depth.ms)
+        }
+        // Include the retained back-buffer budget in DefaultAllocator's target byte ceiling so
+        // holding played media behind the playhead never stops forward loading prematurely.
+        val combinedTargetBytes = (result.target.bytes.toLong() + effectiveBackBytes.toLong())
+            .coerceAtMost(Int.MAX_VALUE.toLong())
+            .toInt()
+        targetBytes = combinedTargetBytes
         val estimatedDepthMs = if (bitrateDecision.bitrateBps != null) result.depth.ms else null
         Log.d(
             TAG,
-            "target_bytes=${result.target.bytes} budget_bytes=$budgetBytes " +
-                "depth_ms=${estimatedDepthMs ?: "unknown"} dolby_vision=$hasDolbyVision " +
+            "target_bytes=$combinedTargetBytes (fwd=${result.target.bytes} back=$effectiveBackBytes back_ms=$backBufferDurationMs) " +
+                "budget_bytes=$budgetBytes depth_ms=${estimatedDepthMs ?: "unknown"} dolby_vision=$hasDolbyVision " +
                 "source=${bitrateDecision.source.logName}",
         )
         val sizingMessage = formatBufferSizingLogMessage(
-            targetBytes = result.target.bytes,
+            targetBytes = combinedTargetBytes,
             budgetBytes = budgetBytes,
             heapLimitBytes = policy.heapLimitBytes,
             estimatedDepthMs = estimatedDepthMs,
@@ -235,7 +261,7 @@ class SiloLoadControl(
             lastLoggedBufferSizingKey = sizingKey
             SiloLog.i(DiagnosticsLogCategory.PLAYBACK, TAG, sizingMessage)
         }
-        return result.target.bytes
+        return combinedTargetBytes
     }
 
     companion object {
@@ -243,6 +269,83 @@ class SiloLoadControl(
         private const val PARALLEL_START_MS = 1_000
         internal const val MIN_TARGET_BUFFER_BYTES = 16 * 1024 * 1024
         internal const val MAX_BACK_BUFFER_MS = 60_000
+        internal const val MAX_MANUAL_BACK_BUFFER_MS = 30 * 60 * 1_000 // 30 minutes
+        internal const val FALLBACK_STREAM_BITRATE_BPS = 12_000_000L // 12 Mbps fallback when unknown
+    }
+}
+
+/**
+ * Computes a heap-safe byte allowance for the user-configured ExoPlayer back-buffer
+ * (up to 512 MiB on large-heap devices, auto-clamped safely on constrained TV boxes).
+ * Returns `0` when [requestedMb] <= 0 (Auto adaptive mode).
+ */
+internal fun computeSafeManualBackBufferBytes(
+    requestedMb: Int,
+    heapLimitBytes: Long,
+    totalRamBytes: Long,
+    forwardTargetBytes: Int,
+    isLowRamDevice: Boolean = false,
+): Int {
+    if (requestedMb <= 0) return 0
+    val mib = 1024L * 1024L
+    val requestedBytes = requestedMb.coerceIn(
+        ExoBackBufferStore.MIN_MANUAL_BACK_BUFFER_MB,
+        ExoBackBufferStore.MAX_MANUAL_BACK_BUFFER_MB,
+    ).toLong() * mib
+
+    val heapCapBytes = if (heapLimitBytes > 0L) {
+        (heapLimitBytes * 72L) / 100L
+    } else {
+        null
+    }
+    val ramCapBytes = if (totalRamBytes > 0L) {
+        (totalRamBytes * 28L) / 100L
+    } else {
+        null
+    }
+    val lowRamCapBytes = if (isLowRamDevice) 64L * mib else null
+
+    val maxTotalBytes = listOfNotNull(heapCapBytes, ramCapBytes, lowRamCapBytes).minOrNull()
+        ?: (128L * mib)
+    val availableForBack = (maxTotalBytes - forwardTargetBytes.toLong().coerceAtLeast(0L))
+        .coerceAtLeast(0L)
+    return minOf(requestedBytes, availableForBack)
+        .coerceAtMost(ExoBackBufferStore.MAX_MANUAL_BACK_BUFFER_MB.toLong() * mib)
+        .toInt()
+}
+
+/**
+ * Converts a byte-sized ExoPlayer back-buffer budget into a millisecond duration for
+ * `LoadControl.getBackBufferDurationUs` using the stream's bitrate (with 10% mux overhead).
+ */
+internal fun computeManualBackBufferDurationMs(
+    backBufferBytes: Int,
+    selectedBitrateBps: Long?,
+): Int {
+    if (backBufferBytes <= 0) return 0
+    val bitrateBps = (selectedBitrateBps ?: SiloLoadControl.FALLBACK_STREAM_BITRATE_BPS)
+        .coerceAtLeast(500_000L)
+    val ms = (backBufferBytes.toDouble() * 8_000.0) / (bitrateBps.toDouble() * 1.10)
+    return ms.toLong()
+        .coerceIn(5_000L, SiloLoadControl.MAX_MANUAL_BACK_BUFFER_MS.toLong())
+        .toInt()
+}
+
+private fun computeInitialBackBufferDurationMs(
+    requestedMb: Int,
+    policy: PlaybackBufferPolicy,
+): Int {
+    val backBytes = computeSafeManualBackBufferBytes(
+        requestedMb = requestedMb,
+        heapLimitBytes = policy.heapLimitBytes,
+        totalRamBytes = policy.totalRamBytes,
+        forwardTargetBytes = policy.targetBufferBytes,
+        isLowRamDevice = policy.isLowRamDevice,
+    )
+    return if (backBytes > 0) {
+        computeManualBackBufferDurationMs(backBytes, selectedBitrateBps = null)
+    } else {
+        computeBackBufferDurationMs(policy.minBufferMs)
     }
 }
 
