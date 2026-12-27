@@ -67,10 +67,35 @@ class SiloMpvPlayerTest {
 
     @Test
     fun `computeSafeCacheBudgetMb clamps native memory safely by device RAM`() {
-        assertEquals(16 to 24, SiloMpvPlayer.computeSafeCacheBudgetMb(requestedBackMb = 128, totalRamMb = 2048, isLowRamDevice = false, isLiveOptimized = false))
-        assertEquals(16 to 20, SiloMpvPlayer.computeSafeCacheBudgetMb(requestedBackMb = 64, totalRamMb = 1536, isLowRamDevice = true, isLiveOptimized = true))
-        assertEquals(32 to 48, SiloMpvPlayer.computeSafeCacheBudgetMb(requestedBackMb = 64, totalRamMb = 4096, isLowRamDevice = false, isLiveOptimized = false))
-        assertEquals(48 to 64, SiloMpvPlayer.computeSafeCacheBudgetMb(requestedBackMb = 128, totalRamMb = 8192, isLowRamDevice = false, isLiveOptimized = false))
+        assertEquals(32 to 24, SiloMpvPlayer.computeSafeCacheBudgetMb(requestedBackMb = 128, totalRamMb = 2048, isLowRamDevice = false, isLiveOptimized = false))
+        assertEquals(32 to 20, SiloMpvPlayer.computeSafeCacheBudgetMb(requestedBackMb = 64, totalRamMb = 1536, isLowRamDevice = true, isLiveOptimized = true))
+        assertEquals(96 to 48, SiloMpvPlayer.computeSafeCacheBudgetMb(requestedBackMb = 128, totalRamMb = 4096, isLowRamDevice = false, isLiveOptimized = false))
+        assertEquals(256 to 96, SiloMpvPlayer.computeSafeCacheBudgetMb(requestedBackMb = 256, totalRamMb = 8192, isLowRamDevice = false, isLiveOptimized = false))
+    }
+
+    @Test
+    fun `parseCustomMpvConf parses directives, strips comments, and protects Android surface keys`() {
+        val raw = """
+            # User overrides
+            demuxer-max-bytes=180MiB # inline comment
+            sub-font-size = "54"
+            deband
+            no-sub-ass-override
+            vo=null
+            wid=0
+            [hdr]
+            tone-mapping=bt.2446a
+        """.trimIndent()
+        val parsed = SiloMpvPlayer.parseCustomMpvConf(raw)
+        assertEquals(
+            listOf(
+                "demuxer-max-bytes" to "180MiB",
+                "sub-font-size" to "54",
+                "deband" to "yes",
+                "sub-ass-override" to "no",
+            ),
+            parsed,
+        )
     }
 
     @Test

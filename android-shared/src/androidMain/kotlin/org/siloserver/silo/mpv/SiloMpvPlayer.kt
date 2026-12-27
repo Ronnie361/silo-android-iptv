@@ -336,7 +336,7 @@ class SiloMpvPlayer(
 
         val configDir = File(appContext.filesDir, "mpv")
         val cacheDir = File(appContext.cacheDir, "mpv")
-        setupMpvDirectories(configDir, cacheDir)
+        setupMpvDirectories(configDir, cacheDir, settings.customMpvConf)
 
         val instance = runCatching { MPVLib.create(appContext) }.getOrNull()
         if (instance == null) {
@@ -395,6 +395,16 @@ class SiloMpvPlayer(
             instance.setOptionString("audio-spdif", "ac3,eac3,dts-hd,truehd")
         }
 
+        // Apply user-authored custom mpv.conf options AFTER built-in defaults so explicit
+        // overrides (e.g. demuxer-max-bytes, sub-font-size, deband, tone-mapping) take effect.
+        val customOptions = parseCustomMpvConf(settings.customMpvConf)
+        for ((key, value) in customOptions) {
+            val rc = runCatching { instance.setOptionString(key, value) }.getOrDefault(-1)
+            if (rc < 0) {
+                Log.w(TAG, "Custom mpv.conf option rejected ($rc): $key=$value")
+            }
+        }
+
         instance.init()
         instance.addObserver(this)
 
@@ -436,10 +446,16 @@ class SiloMpvPlayer(
         return instance
     }
 
-    private fun setupMpvDirectories(configDir: File, cacheDir: File) {
+    private fun setupMpvDirectories(configDir: File, cacheDir: File, customMpvConf: String) {
         runCatching {
             if (!configDir.exists()) configDir.mkdirs()
             if (!cacheDir.exists()) cacheDir.mkdirs()
+            val mpvConf = File(configDir, "mpv.conf")
+            if (customMpvConf.isBlank()) {
+                if (mpvConf.exists()) mpvConf.delete()
+            } else {
+                mpvConf.writeText(customMpvConf)
+            }
             val fontsConf = File(configDir, "fonts.conf")
             if (!fontsConf.exists()) {
                 val fcCache = File(appContext.cacheDir, "fontconfig")
@@ -1743,6 +1759,61 @@ class SiloMpvPlayer(
         /** `dev.jdtech.mpv:libmpv` targets Android 8.0+ (API 26); fall back to ExoPlayer on API 24-25. */
         fun isSupportedOnDevice(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
 
+        private val PROTECTED_MPV_CONF_KEYS = setOf(
+            "wid",
+            "config",
+            "config-dir",
+            "vo",
+            "force-window",
+            "gpu-context",
+        )
+
+        /**
+         * Parses top-level `key=value` directives from a user-authored `mpv.conf`.
+         * Ignores blank lines, `#` comments, `[profile]` sections (loaded natively by mpv
+         * from `config-dir/mpv.conf`), and Android surface-plumbing options that would break EGL.
+         */
+        internal fun parseCustomMpvConf(raw: String): List<Pair<String, String>> {
+            if (raw.isBlank()) return emptyList()
+            val result = mutableListOf<Pair<String, String>>()
+            var inProfileSection = false
+            for (rawLine in raw.lineSequence()) {
+                val stripped = stripInlineComment(rawLine).trim()
+                if (stripped.isEmpty()) continue
+                if (stripped.startsWith("[") && stripped.endsWith("]")) {
+                    val section = stripped.substring(1, stripped.length - 1).trim()
+                    inProfileSection = !section.equals("default", ignoreCase = true)
+                    continue
+                }
+                if (inProfileSection) continue
+                val eq = stripped.indexOf('=')
+                val (key, value) = if (eq > 0) {
+                    stripped.substring(0, eq).trim() to stripped.substring(eq + 1).trim().trim('"')
+                } else if (stripped.startsWith("no-") && stripped.length > 3) {
+                    stripped.substring(3).trim() to "no"
+                } else {
+                    stripped to "yes"
+                }
+                val cleanKey = key.removePrefix("--").lowercase()
+                if (cleanKey.isEmpty() || cleanKey in PROTECTED_MPV_CONF_KEYS) continue
+                result.add(cleanKey to value)
+            }
+            return result
+        }
+
+        private fun stripInlineComment(line: String): String {
+            var inSingle = false
+            var inDouble = false
+            for (i in line.indices) {
+                when (val ch = line[i]) {
+                    '\'' -> if (!inDouble) inSingle = !inSingle
+                    '"' -> if (!inSingle) inDouble = !inDouble
+                    '#' -> if (!inSingle && !inDouble) return line.substring(0, i)
+                }
+            }
+            return line
+        }
+
         internal fun computeSafeCacheBudgetMb(
             requestedBackMb: Int,
             totalRamMb: Int,
@@ -1750,17 +1821,19 @@ class SiloMpvPlayer(
             isLiveOptimized: Boolean,
         ): Pair<Int, Int> {
             val maxBack = when {
-                isLowRamDevice || (totalRamMb in 1..2500) -> 16
-                totalRamMb in 2501..4500 -> 32
-                else -> 48
+                isLowRamDevice || (totalRamMb in 1..2500) -> 32
+                totalRamMb in 2501..4500 -> 96
+                totalRamMb in 4501..7000 -> 192
+                else -> MpvSettingsStore.MAX_BACK_BUFFER_MB
             }
-            val backMb = requestedBackMb.coerceIn(16, maxBack)
+            val backMb = requestedBackMb.coerceIn(MpvSettingsStore.MIN_BACK_BUFFER_MB, maxBack)
             val forwardMb = when {
                 isLiveOptimized && (isLowRamDevice || totalRamMb in 1..2500) -> 20
                 isLiveOptimized -> 32
                 isLowRamDevice || (totalRamMb in 1..2500) -> 24
                 totalRamMb in 2501..4500 -> 48
-                else -> 64
+                totalRamMb in 4501..7000 -> 64
+                else -> 96
             }
             return backMb to forwardMb
         }

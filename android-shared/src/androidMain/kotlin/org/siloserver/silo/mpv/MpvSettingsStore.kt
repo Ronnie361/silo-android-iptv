@@ -45,6 +45,7 @@ data class MpvSettings(
     val deinterlaceMode: MpvDeinterlaceMode = MpvDeinterlaceMode.AUTO,
     val backBufferMb: Int = 64,
     val audioPassthrough: Boolean = false,
+    val customMpvConf: String = "",
 )
 
 /**
@@ -59,6 +60,7 @@ class MpvSettingsStore(private val context: Context) {
         val DEINTERLACE_MODE = stringPreferencesKey("deinterlace_mode")
         val BACK_BUFFER_MB = intPreferencesKey("back_buffer_mb")
         val AUDIO_PASSTHROUGH = booleanPreferencesKey("audio_passthrough")
+        val CUSTOM_MPV_CONF = stringPreferencesKey("custom_mpv_conf")
     }
 
     val settings: Flow<MpvSettings> = context.mpvSettingsDataStore.data.map { prefs ->
@@ -67,8 +69,9 @@ class MpvSettingsStore(private val context: Context) {
             iptvUseMpv = prefs[Keys.IPTV_USE_MPV] ?: false,
             hwdecMode = MpvHwDecMode.fromName(prefs[Keys.HWDEC_MODE]),
             deinterlaceMode = MpvDeinterlaceMode.fromName(prefs[Keys.DEINTERLACE_MODE]),
-            backBufferMb = (prefs[Keys.BACK_BUFFER_MB] ?: 64).coerceIn(16, 256),
+            backBufferMb = (prefs[Keys.BACK_BUFFER_MB] ?: 64).coerceIn(MIN_BACK_BUFFER_MB, MAX_BACK_BUFFER_MB),
             audioPassthrough = prefs[Keys.AUDIO_PASSTHROUGH] ?: false,
+            customMpvConf = prefs[Keys.CUSTOM_MPV_CONF] ?: "",
         )
     }
 
@@ -91,10 +94,21 @@ class MpvSettingsStore(private val context: Context) {
     }
 
     suspend fun setBackBufferMb(mb: Int) {
-        context.mpvSettingsDataStore.edit { it[Keys.BACK_BUFFER_MB] = mb.coerceIn(16, 256) }
+        context.mpvSettingsDataStore.edit {
+            it[Keys.BACK_BUFFER_MB] = mb.coerceIn(MIN_BACK_BUFFER_MB, MAX_BACK_BUFFER_MB)
+        }
     }
 
     suspend fun setAudioPassthrough(enabled: Boolean) {
         context.mpvSettingsDataStore.edit { it[Keys.AUDIO_PASSTHROUGH] = enabled }
+    }
+
+    suspend fun setCustomMpvConf(conf: String) {
+        context.mpvSettingsDataStore.edit { it[Keys.CUSTOM_MPV_CONF] = conf }
+    }
+
+    companion object {
+        const val MIN_BACK_BUFFER_MB = 16
+        const val MAX_BACK_BUFFER_MB = 512
     }
 }
