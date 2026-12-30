@@ -46,23 +46,41 @@ jobs:
       - name: Accept Android SDK licenses
         run: (yes || true) | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
 
+      - name: Cache Robolectric Android runtimes
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-${{ runner.os }}-${{ hashFiles('gradle/libs.versions.toml', '**/build.gradle.kts') }}
+          restore-keys: |
+            robolectric-${{ runner.os }}-
+
       - name: Run IPTV & load-control unit tests
+        shell: bash
         run: |
+          set -o pipefail
+          LOG_FILE="${RUNNER_TEMP}/iptv-tests.log"
+          DELAYS=(30 60 90)
           for attempt in 1 2 3 4; do
             if ./gradlew \
+              -Dorg.gradle.jvmargs="-Xmx4g -Dfile.encoding=UTF-8" \
               :shared:testDebugUnitTest --tests "org.siloserver.silo.iptv.*" \
               :android-shared:testDebugUnitTest \
                 --tests "org.siloserver.silo.iptv.*" \
                 --tests "org.siloserver.silo.common.player.SiloLoadControlTest" \
                 --tests "org.siloserver.silo.common.player.PlaybackBufferPolicyTest" \
-              --max-workers=2; then
+              --max-workers=2 2>&1 | tee "${LOG_FILE}"; then
               exit 0
             fi
-            if [ "${attempt}" -lt 4 ]; then
-              echo "Attempt ${attempt} failed (possible Maven Central 429), retrying in 30s..."
-              sleep 30
+            if [ "${attempt}" -lt 4 ] && grep -Eqi '(429|Too Many Requests|403|Could not GET|Could not download|Connection reset|timed out)' "${LOG_FILE}"; then
+              delay="${DELAYS[$((attempt - 1))]}"
+              echo "Attempt ${attempt} hit a transient Maven/network error, retrying in ${delay}s..."
+              sleep "${delay}"
+            else
+              break
             fi
           done
+          SUMMARY="$(grep -E '(FAILED|Error:|Exception:|Could not |Received status code|FAILURE:|> )' "${LOG_FILE}" | tail -n 20 | tr '\n' ' ' | cut -c1-1200)"
+          echo "::error title=Unit test failure::${SUMMARY:-Gradle test task failed}"
           exit 1
 
   build-phone:

@@ -219,15 +219,14 @@ class IptvCoreUnitTest {
         val url = lanServer.start(hostOverride = "127.0.0.1").getOrThrow()
         try {
             val payload = """{"version":1,"exportedAtMs":1000,"accounts":[{"id":"x1","name":"Omega","type":"XTREAM","serverUrl":"http://tv.example:8080","username":"alice","password":"pw"}]}"""
-            val pushRes = IptvLanSyncClient.pushEncryptedBackupToTv(url, lanServer.pin, payload)
+            val pushRes = IptvLanSyncClient.pushEncryptedBackupToTv(url, lanServer.pin, payload, iterations = 15_000)
             assertTrue(pushRes.isSuccess, "Expected LAN push success, got ${pushRes.exceptionOrNull()}")
             assertEquals(2, pushRes.getOrThrow())
             assertEquals(listOf(payload), received)
 
-            val wrongPinRes = IptvLanSyncClient.pushEncryptedBackupToTv(url, "000000", payload)
-            if (lanServer.pin != "000000") {
-                assertTrue(wrongPinRes.isFailure)
-            }
+            val wrongPin = if (lanServer.pin == "000000") "111111" else "000000"
+            val wrongPinRes = IptvLanSyncClient.pushEncryptedBackupToTv(url, wrongPin, payload, iterations = 15_000)
+            assertTrue(wrongPinRes.isFailure, "Expected wrong PIN rejection")
         } finally {
             lanServer.stop()
         }

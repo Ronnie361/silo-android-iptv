@@ -16,6 +16,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.siloserver.silo.iptv.IptvBackupCrypto
+import org.siloserver.silo.iptv.IptvEncryptedBackupEnvelope
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.OutputStream
@@ -487,6 +488,7 @@ object IptvLanSyncClient {
         tvAddressOrUrl: String,
         pin: String,
         plainBackupJson: String,
+        iterations: Int = IptvEncryptedBackupEnvelope.DEFAULT_ITERATIONS,
     ): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
             val cleanPin = pin.trim()
@@ -497,7 +499,7 @@ object IptvLanSyncClient {
                 baseUrl = "http://$baseUrl"
             }
             val endpoint = if (baseUrl.endsWith("/sync")) baseUrl else "$baseUrl/sync"
-            val encrypted = IptvBackupCrypto.encrypt(plainBackupJson, cleanPin)
+            val encrypted = IptvBackupCrypto.encrypt(plainBackupJson, cleanPin, iterations = iterations)
 
             val request = Request.Builder()
                 .url(endpoint)
