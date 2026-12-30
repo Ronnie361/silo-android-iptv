@@ -20,6 +20,32 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
+// IPTV-HOOK: local crash diagnostic download & Wi-Fi QR transfer on TV
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.launch
+import org.koin.compose.koinInject
+import org.siloserver.silo.common.diagnostics.DiagnosticsBundleBuilder
+import org.siloserver.silo.common.diagnostics.DiagnosticsRedactionTokenProvider
+import org.siloserver.silo.common.diagnostics.PendingReportStore
+import org.siloserver.silo.iptv.DiagnosticsLocalExporter
+import org.siloserver.silo.iptv.ExportedDiagnosticReport
+import org.siloserver.silo.iptv.sync.IptvLanSyncServer
+import org.siloserver.silo.tv.ui.screens.auth.QrCodePanel
 import org.koin.compose.viewmodel.koinViewModel
 import org.siloserver.silo.common.diagnostics.DiagnosticsAvailabilityUi
 import org.siloserver.silo.common.diagnostics.DiagnosticsDestinationKind
@@ -44,6 +70,15 @@ fun TvDiagnosticsReportScreen(
     var sentState by remember { mutableStateOf("processing") }
     var uploadNotice by remember { mutableStateOf<DiagnosticsUploadDecision?>(null) }
     var uploadNoticeIsError by remember { mutableStateOf(true) }
+    // IPTV-HOOK: local diagnostic export & Wi-Fi QR download state
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val pendingReportStore: PendingReportStore = koinInject()
+    val bundleBuilder: DiagnosticsBundleBuilder = koinInject()
+    val redactionTokens: DiagnosticsRedactionTokenProvider = koinInject()
+    var exportNotice by remember { mutableStateOf<String?>(null) }
+    var exportNoticeIsError by remember { mutableStateOf(false) }
+    var qrExportReport by remember { mutableStateOf<ExportedDiagnosticReport?>(null) }
     BackHandler(onBack = onBack)
     TvDiagnosticsPage(title = stringResource(CommonR.string.diagnostics_report_title)) {
         val shortId = sentShortId
@@ -171,6 +206,71 @@ fun TvDiagnosticsReportScreen(
                                 modifier = Modifier.weight(1f),
                             )
                         }
+                        // IPTV-HOOK: Save crash log locally or download to Phone via Wi-Fi QR
+                        exportNotice?.let { msg ->
+                            Text(
+                                text = msg,
+                                color = if (exportNoticeIsError) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.primary
+                                },
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            TvDiagnosticsAction(
+                                label = "Download to Phone (QR)",
+                                enabled = !uploading,
+                                onClick = {
+                                    scope.launch {
+                                        DiagnosticsLocalExporter.exportReport(
+                                            reportId = report.id,
+                                            pendingReportStore = pendingReportStore,
+                                            bundleBuilder = bundleBuilder,
+                                            redactionTokenProvider = redactionTokens,
+                                        ).onSuccess { exported ->
+                                            exportNotice = null
+                                            qrExportReport = exported
+                                        }.onFailure { err ->
+                                            exportNoticeIsError = true
+                                            exportNotice = err.message ?: "Could not prepare diagnostic log"
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                            TvDiagnosticsAction(
+                                label = "Save to TV Downloads",
+                                enabled = !uploading,
+                                onClick = {
+                                    scope.launch {
+                                        DiagnosticsLocalExporter.exportReport(
+                                            reportId = report.id,
+                                            pendingReportStore = pendingReportStore,
+                                            bundleBuilder = bundleBuilder,
+                                            redactionTokenProvider = redactionTokens,
+                                        ).onSuccess { exported ->
+                                            DiagnosticsLocalExporter.saveToDeviceDownloads(
+                                                context = context,
+                                                fileName = exported.textFileName,
+                                                mimeType = "text/plain",
+                                                bytes = exported.textContent.toByteArray(Charsets.UTF_8),
+                                            ).onSuccess { savedPath ->
+                                                exportNoticeIsError = false
+                                                exportNotice = "Saved to $savedPath"
+                                            }.onFailure { err ->
+                                                exportNoticeIsError = true
+                                                exportNotice = err.message ?: "Could not save file"
+                                            }
+                                        }.onFailure { err ->
+                                            exportNoticeIsError = true
+                                            exportNotice = err.message ?: "Could not prepare diagnostic log"
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
                     }
                 }
             }
@@ -193,6 +293,89 @@ fun TvDiagnosticsReportScreen(
             },
             onDismiss = { confirmDelete = false },
         )
+    }
+    // IPTV-HOOK: Wi-Fi QR download dialog for TV crash logs
+    qrExportReport?.let { exported ->
+        TvDiagnosticQrDownloadDialog(
+            exported = exported,
+            onDismiss = { qrExportReport = null },
+        )
+    }
+}
+
+@Composable
+private fun TvDiagnosticQrDownloadDialog(
+    exported: ExportedDiagnosticReport,
+    onDismiss: () -> Unit,
+) {
+    var serverUrl by remember { mutableStateOf<String?>(null) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+    var downloaded by remember { mutableStateOf(false) }
+
+    DisposableEffect(exported.reportId) {
+        val lanServer = IptvLanSyncServer(
+            mode = IptvLanSyncServer.Mode.SendBackup(
+                encryptedEnvelopeJson = exported.textContent,
+                fileName = exported.textFileName,
+                pageHeading = "Download Silo Crash Log",
+                pageDescription = "Redacted diagnostic report from your Android TV (${exported.textFileName}).",
+                contentType = "text/plain; charset=utf-8",
+            ),
+            onBackupDownloaded = { downloaded = true },
+        )
+        lanServer.start()
+            .onSuccess { serverUrl = it }
+            .onFailure { errorMsg = it.message ?: "Could not start local Wi-Fi server" }
+        onDispose { lanServer.stop() }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.88f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Row(
+                modifier = Modifier
+                    .width(660.dp)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(Color(0xFF121820))
+                    .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(18.dp))
+                    .padding(24.dp),
+                horizontalArrangement = Arrangement.spacedBy(24.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (serverUrl != null) {
+                    QrCodePanel(content = serverUrl!!, size = 190.dp)
+                }
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Download Crash Log to Phone",
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = "Scan this QR code with your phone on the same Wi-Fi to download ${exported.textFileName}.",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    serverUrl?.let { url ->
+                        Text(url, fontFamily = FontFamily.Monospace)
+                    }
+                    errorMsg?.let { err ->
+                        Text(err, color = MaterialTheme.colorScheme.error)
+                    }
+                    if (downloaded) {
+                        Text("Downloaded to phone!", color = MaterialTheme.colorScheme.primary)
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    TvDiagnosticsAction(label = "Close", onClick = onDismiss)
+                }
+            }
+        }
     }
 }
 

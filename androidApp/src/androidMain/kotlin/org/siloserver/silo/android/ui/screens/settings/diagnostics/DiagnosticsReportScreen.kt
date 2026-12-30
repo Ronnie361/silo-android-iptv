@@ -1,6 +1,18 @@
 package org.siloserver.silo.android.ui.screens.settings.diagnostics
 
 import org.siloserver.silo.android.ui.components.SiloConfirmDialog
+// IPTV-HOOK: local crash diagnostic download & stack copy
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.platform.LocalContext
+import kotlinx.coroutines.launch
+import org.koin.compose.koinInject
+import org.siloserver.silo.common.diagnostics.DiagnosticsBundleBuilder
+import org.siloserver.silo.common.diagnostics.DiagnosticsRedactionTokenProvider
+import org.siloserver.silo.common.diagnostics.PendingReportStore
+import org.siloserver.silo.iptv.DiagnosticsLocalExporter
+import org.siloserver.silo.iptv.ExportedDiagnosticReport
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -64,6 +76,52 @@ fun DiagnosticsReportScreen(
     var sentState by remember { mutableStateOf("processing") }
     var uploadNotice by remember { mutableStateOf<DiagnosticsUploadDecision?>(null) }
     var uploadNoticeIsError by remember { mutableStateOf(true) }
+    // IPTV-HOOK: local diagnostic download state
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val clipboard = LocalClipboardManager.current
+    val pendingReportStore: PendingReportStore = koinInject()
+    val bundleBuilder: DiagnosticsBundleBuilder = koinInject()
+    val redactionTokens: DiagnosticsRedactionTokenProvider = koinInject()
+    var pendingExport by remember { mutableStateOf<ExportedDiagnosticReport?>(null) }
+    var exportNotice by remember { mutableStateOf<String?>(null) }
+    var exportNoticeIsError by remember { mutableStateOf(false) }
+
+    val saveTextLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/plain"),
+    ) { uri ->
+        val exp = pendingExport ?: return@rememberLauncherForActivityResult
+        if (uri == null) return@rememberLauncherForActivityResult
+        runCatching {
+            context.contentResolver.openOutputStream(uri)?.use { out ->
+                out.write(exp.textContent.toByteArray(Charsets.UTF_8))
+            } ?: error("Could not open file for writing")
+        }.onSuccess {
+            exportNoticeIsError = false
+            exportNotice = "Saved ${exp.textFileName}"
+        }.onFailure { err ->
+            exportNoticeIsError = true
+            exportNotice = err.message ?: "Failed to save diagnostic log"
+        }
+    }
+
+    val saveArchiveLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/gzip"),
+    ) { uri ->
+        val exp = pendingExport ?: return@rememberLauncherForActivityResult
+        if (uri == null) return@rememberLauncherForActivityResult
+        runCatching {
+            context.contentResolver.openOutputStream(uri)?.use { out ->
+                out.write(exp.archiveBytes)
+            } ?: error("Could not open file for writing")
+        }.onSuccess {
+            exportNoticeIsError = false
+            exportNotice = "Saved ${exp.archiveFileName}"
+        }.onFailure { err ->
+            exportNoticeIsError = true
+            exportNotice = err.message ?: "Failed to save diagnostic archive"
+        }
+    }
     Scaffold(
         topBar = {
             SiloTopBar(
@@ -218,6 +276,85 @@ fun DiagnosticsReportScreen(
                                 modifier = Modifier.weight(1f),
                             ) { Text(stringResource(CommonR.string.diagnostics_erase_confirm)) }
                         }
+                        // IPTV-HOOK: Download redacted crash diagnostic log locally
+                        exportNotice?.let { msg ->
+                            Text(
+                                text = msg,
+                                color = if (exportNoticeIsError) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.primary
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                            OutlinedButton(
+                                enabled = !uploading,
+                                onClick = {
+                                    scope.launch {
+                                        DiagnosticsLocalExporter.exportReport(
+                                            reportId = report.id,
+                                            pendingReportStore = pendingReportStore,
+                                            bundleBuilder = bundleBuilder,
+                                            redactionTokenProvider = redactionTokens,
+                                        ).onSuccess { exported ->
+                                            pendingExport = exported
+                                            saveTextLauncher.launch(exported.textFileName)
+                                        }.onFailure { err ->
+                                            exportNoticeIsError = true
+                                            exportNotice = err.message ?: "Could not prepare diagnostic log"
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                            ) { Text("Download Log (.txt)") }
+                            OutlinedButton(
+                                enabled = !uploading,
+                                onClick = {
+                                    scope.launch {
+                                        DiagnosticsLocalExporter.exportReport(
+                                            reportId = report.id,
+                                            pendingReportStore = pendingReportStore,
+                                            bundleBuilder = bundleBuilder,
+                                            redactionTokenProvider = redactionTokens,
+                                        ).onSuccess { exported ->
+                                            pendingExport = exported
+                                            saveArchiveLauncher.launch(exported.archiveFileName)
+                                        }.onFailure { err ->
+                                            exportNoticeIsError = true
+                                            exportNotice = err.message ?: "Could not prepare archive"
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                            ) { Text("Archive (.tar.gz)") }
+                        }
+                        OutlinedButton(
+                            enabled = !uploading,
+                            onClick = {
+                                scope.launch {
+                                    DiagnosticsLocalExporter.exportReport(
+                                        reportId = report.id,
+                                        pendingReportStore = pendingReportStore,
+                                        bundleBuilder = bundleBuilder,
+                                        redactionTokenProvider = redactionTokens,
+                                    ).onSuccess { exported ->
+                                        clipboard.setText(AnnotatedString(exported.stackTrace ?: exported.textContent))
+                                        exportNoticeIsError = false
+                                        exportNotice = if (exported.stackTrace != null) {
+                                            "Copied crash stack trace to clipboard"
+                                        } else {
+                                            "Copied diagnostic log to clipboard"
+                                        }
+                                    }.onFailure { err ->
+                                        exportNoticeIsError = true
+                                        exportNotice = err.message ?: "Could not read diagnostic log"
+                                    }
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text("Copy Crash Log to Clipboard") }
                     }
                 }
             }

@@ -263,6 +263,14 @@ fun IptvTvVodScreen(
                         CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 2.dp, color = Color.White)
                         Text(state.syncMessage!!, color = IptvDesignTokens.TextSecondary, fontSize = 11.sp)
                     }
+                } else if (!state.syncError.isNullOrBlank()) {
+                    Text(
+                        text = state.syncError!!,
+                        color = IptvDesignTokens.DestructiveRed,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
 
@@ -643,7 +651,7 @@ private fun TvVodMovieDetailOverlay(
                 val hasResume = progress != null && progress.positionMs >= 10_000L
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     IptvTvPillButton(
-                        label = if (hasResume) "Resume (${formatTvVodTime(progress!!.positionMs)})" else "Play Movie",
+                        label = if (hasResume) "Resume (${formatTvVodTime(progress.positionMs)})" else "Play Movie",
                         icon = Icons.Rounded.PlayArrow,
                         emphasized = true,
                         focusRequester = playFocus,
@@ -801,7 +809,7 @@ private fun TvVodSeriesDetailOverlay(
                                     )
                                     val sub = listOfNotNull(
                                         ep.duration,
-                                        if (hasResume) "Resume ${formatTvVodTime(prog!!.positionMs)}" else null,
+                                        if (hasResume) "Resume ${formatTvVodTime(prog.positionMs)}" else null,
                                     ).joinToString(" · ")
                                     if (sub.isNotBlank()) {
                                         Text(

@@ -73,7 +73,13 @@ class IptvLanSyncServer(
 ) {
     sealed interface Mode {
         data object Receive : Mode
-        data class SendBackup(val encryptedEnvelopeJson: String, val fileName: String = "silo-iptv-backup.silo-iptv") : Mode
+        data class SendBackup(
+            val encryptedEnvelopeJson: String,
+            val fileName: String = "silo-iptv-backup.silo-iptv",
+            val pageHeading: String = "Download Encrypted Live TV Backup",
+            val pageDescription: String = "Your IPTV providers, passwords, and favourites are encrypted with AES-256-GCM using the 6-digit PIN shown on your TV.",
+            val contentType: String = "application/octet-stream",
+        ) : Mode
     }
 
     private val random = SecureRandom()
@@ -146,7 +152,7 @@ class IptvLanSyncServer(
                 method == "GET" && (rawPath == "/$token" || rawPath == "/$token/") -> {
                     val html = when (mode) {
                         is Mode.Receive -> buildReceiveHtml(token)
-                        is Mode.SendBackup -> buildSendHtml(token, mode.fileName)
+                        is Mode.SendBackup -> buildSendHtml(token, mode.fileName, mode.pageHeading, mode.pageDescription)
                     }
                     writeResponse(output, 200, "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
                 }
@@ -156,7 +162,7 @@ class IptvLanSyncServer(
                     writeResponse(
                         output = output,
                         status = 200,
-                        contentType = "application/octet-stream",
+                        contentType = mode.contentType,
                         body = bytes,
                         extraHeaders = mapOf("Content-Disposition" to "attachment; filename=\"${mode.fileName}\""),
                     )
@@ -301,13 +307,13 @@ class IptvLanSyncServer(
         return map
     }
 
-    private fun buildSendHtml(tok: String, fileName: String): String = """
+    private fun buildSendHtml(tok: String, fileName: String, heading: String, description: String): String = """
         <!doctype html>
         <html lang="en">
         <head>
           <meta charset="utf-8"/>
           <meta name="viewport" content="width=device-width,initial-scale=1"/>
-          <title>Silo Live TV Backup</title>
+          <title>$heading</title>
           <style>
             body{font-family:-apple-system,system-ui,sans-serif;background:#090d12;color:#f5f7fa;margin:0;padding:24px;display:flex;justify-content:center}
             .card{max-width:420px;width:100%;background:#121922;border:1px solid rgba(255,255,255,.12);border-radius:16px;padding:24px}
@@ -318,8 +324,8 @@ class IptvLanSyncServer(
         </head>
         <body>
           <div class="card">
-            <h1>Download Encrypted Live TV Backup</h1>
-            <p>Your IPTV providers, passwords, and favourites are encrypted with AES-256-GCM using the 6-digit PIN shown on your TV.</p>
+            <h1>$heading</h1>
+            <p>$description</p>
             <a class="btn" href="/$tok/download" download="$fileName">Download $fileName</a>
           </div>
         </body>

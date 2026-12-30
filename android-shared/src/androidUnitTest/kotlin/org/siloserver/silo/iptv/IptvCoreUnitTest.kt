@@ -17,6 +17,7 @@ import org.siloserver.silo.iptv.db.IptvDatabase
 import org.siloserver.silo.iptv.db.IptvProgramEntity
 import org.siloserver.silo.iptv.epg.XmltvStreamParser
 import org.siloserver.silo.iptv.repository.IptvRepository
+import org.siloserver.silo.iptv.repository.XtreamVodStreamParser
 import org.siloserver.silo.iptv.store.IptvSettingsStore
 import org.siloserver.silo.iptv.sync.IptvLanSyncClient
 import org.siloserver.silo.iptv.sync.IptvLanSyncServer
@@ -316,5 +317,55 @@ class IptvCoreUnitTest {
         assertEquals(120_000L, repo.getVodProgress(account.id, movies[0].itemKey)?.positionMs)
         repo.saveVodProgress(account.id, movies[0].itemKey, 580_000L, 600_000L)
         assertEquals(null, repo.getVodProgress(account.id, movies[0].itemKey))
+    }
+
+    @Test
+    fun streamingVodParserHandlesGzipBomNestedFieldsAndBatches() = runTest {
+        val rawMovies = "\uFEFF" + """
+            [
+              {"stream_id": 1, "name": "Movie One", "category_id": 10, "container_extension": "mkv", "stream_icon": "https://img/1.jpg", "rating": 7.5, "added": "1700000000", "category_ids": [10, 11], "extra": {"nested": true}},
+              {"stream_id": null, "name": "Malformed Missing Id"},
+              {"stream_id": "2", "name": "Movie Two", "category_id": "99", "container_extension": null, "rating": "0", "is_adult": "1"},
+              {"stream_id": 3, "name": "Movie Three", "category_id": "10", "container_extension": "mp4"}
+            ]
+        """.trimIndent()
+        val gzMovies = ByteArrayOutputStream().use { bos ->
+            GZIPOutputStream(bos).use { it.write(rawMovies.toByteArray(Charsets.UTF_8)) }
+            bos.toByteArray()
+        }
+        val batches = mutableListOf<Int>()
+        val parsed = mutableListOf<String>()
+        val summary = XtreamVodStreamParser.parseVodMovies(
+            inputStream = ByteArrayInputStream(gzMovies),
+            accountId = "acc1",
+            adultCategoryIds = setOf("99"),
+            batchSize = 2,
+        ) { batch, _ ->
+            batches.add(batch.size)
+            parsed.addAll(batch.map { "${it.streamId}:${it.name}:${it.isAdult}" })
+        }
+
+        assertEquals(3, summary.totalParsed)
+        assertEquals(listOf(2, 1), batches)
+        assertEquals(
+            listOf("1:Movie One:false", "2:Movie Two:true", "3:Movie Three:false"),
+            parsed,
+        )
+
+        val rawSeries = """
+            [
+              {"series_id": 42, "name": "Dark", "category_id": "20", "backdrop_path": ["https://img/bg1.jpg", "https://img/bg2.jpg"], "plot": "Time loop.", "releaseDate": "2017-12-01", "rating": 8.7}
+            ]
+        """.trimIndent()
+        val parsedSeries = mutableListOf<String>()
+        XtreamVodStreamParser.parseSeries(
+            inputStream = ByteArrayInputStream(rawSeries.toByteArray(Charsets.UTF_8)),
+            accountId = "acc1",
+            adultCategoryIds = emptySet(),
+            batchSize = 2,
+        ) { batch, _ ->
+            parsedSeries.addAll(batch.map { "${it.seriesId}:${it.name}:${it.backdropUrl}" })
+        }
+        assertEquals(listOf("42:Dark:https://img/bg1.jpg"), parsedSeries)
     }
 }

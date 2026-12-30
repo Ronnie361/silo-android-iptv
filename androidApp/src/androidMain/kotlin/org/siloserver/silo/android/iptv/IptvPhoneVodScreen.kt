@@ -303,6 +303,13 @@ fun IptvPhoneVodScreen(
                 CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
                 Text(state.syncMessage!!, color = Color.White, fontSize = 12.sp)
             }
+        } else if (!state.syncError.isNullOrBlank()) {
+            Text(
+                text = state.syncError!!,
+                color = IptvDesignTokens.DestructiveRed,
+                fontSize = 12.sp,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+            )
         }
 
         Spacer(Modifier.height(8.dp))
@@ -311,7 +318,7 @@ fun IptvPhoneVodScreen(
         val isEmpty = if (expectedKind == IptvVodKind.SERIES) state.series.isEmpty() else state.movies.isEmpty()
         if (isEmpty && !state.isSyncing && !state.isQuerying) {
             Box(
-                modifier = Modifier.fillMaxSize().padding(32.dp),
+                modifier = Modifier.weight(1f).fillMaxWidth().padding(32.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -340,7 +347,7 @@ fun IptvPhoneVodScreen(
         } else {
             LazyVerticalGrid(
                 columns = GridCells.Adaptive(minSize = 108.dp),
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier.weight(1f).fillMaxWidth(),
                 contentPadding = PaddingValues(
                     start = 16.dp,
                     end = 16.dp,
@@ -680,7 +687,7 @@ private fun PhoneVodMovieDetailSheet(
                     Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        if (hasResume) "Resume (${formatVodDurationMs(progress!!.positionMs)})" else "Play Movie",
+                        if (hasResume) "Resume (${formatVodDurationMs(progress.positionMs)})" else "Play Movie",
                         fontWeight = FontWeight.Bold,
                     )
                 }
@@ -811,7 +818,7 @@ private fun PhoneVodSeriesDetailSheet(
                                     )
                                     val sub = listOfNotNull(
                                         ep.duration,
-                                        if (hasResume) "Resume ${formatVodDurationMs(prog!!.positionMs)}" else null,
+                                        if (hasResume) "Resume ${formatVodDurationMs(prog.positionMs)}" else null,
                                     ).joinToString(" · ")
                                     if (sub.isNotBlank()) {
                                         Text(sub, color = IptvDesignTokens.TextTertiary, fontSize = 12.sp)

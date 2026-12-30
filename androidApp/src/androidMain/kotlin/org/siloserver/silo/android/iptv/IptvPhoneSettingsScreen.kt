@@ -216,20 +216,19 @@ fun IptvPhoneSettingsScreen(
                             title = "Show IPTV Movies & Series",
                             checked = state.settings.vodEnabled,
                             onChange = { enabled ->
-                                scope.launch {
-                                    settingsStore.setVodEnabled(enabled)
-                                    if (enabled) {
-                                        vodViewModel?.refreshVodCatalogNow()
-                                    }
-                                }
+                                scope.launch { settingsStore.setVodEnabled(enabled) }
                             },
                         )
                         if (state.settings.vodEnabled) {
                             val vodState = vodViewModel?.uiState?.collectAsState()?.value
                             PhoneClickItem(
                                 title = "Refresh Movies & Series catalog",
-                                value = if (vodState?.isSyncing == true) "Syncing…" else "Sync now",
-                                onClick = { vodViewModel?.refreshVodCatalogNow() },
+                                value = if (vodState?.isSyncing == true) (vodState.syncMessage ?: "Syncing…") else "Sync now",
+                                onClick = {
+                                    if (vodState?.isSyncing != true) {
+                                        vodViewModel?.refreshVodCatalogNow()
+                                    }
+                                },
                             )
                         }
                     }

@@ -33,6 +33,7 @@ data class IptvVodUiState(
     val progressByKey: Map<String, IptvVodResumeProgress> = emptyMap(),
     val isSyncing: Boolean = false,
     val syncMessage: String? = null,
+    val syncError: String? = null,
     val isQuerying: Boolean = false,
     val selectedMovieDetails: IptvVodMovieDetails? = null,
     val loadingMovieDetails: Boolean = false,
@@ -126,6 +127,7 @@ class IptvVodViewModel(
         val progress: Map<String, IptvVodResumeProgress>,
         val syncing: Boolean,
         val syncMsg: String?,
+        val syncErr: String?,
         val querying: Boolean,
     )
 
@@ -136,8 +138,10 @@ class IptvVodViewModel(
         repository.vodSyncing,
         repository.vodSyncMessage,
     ) { m, s, p, syncing, msg ->
-        ListSlice(m, s, p, syncing, msg, _isQuerying.value)
-    }.combine(_isQuerying) { slice, q -> slice.copy(querying = q) }
+        ListSlice(m, s, p, syncing, msg, null, false)
+    }.combine(combine(repository.vodSyncError, _isQuerying) { err, q -> err to q }) { slice, (err, q) ->
+        slice.copy(syncErr = err, querying = q)
+    }
 
     val uiState: StateFlow<IptvVodUiState> = combine(
         baseState,
@@ -156,6 +160,7 @@ class IptvVodViewModel(
             progressByKey = lists.progress,
             isSyncing = lists.syncing,
             syncMessage = lists.syncMsg,
+            syncError = lists.syncErr,
             isQuerying = lists.querying,
             selectedMovieDetails = details.movieDetails,
             loadingMovieDetails = details.loadingMovie,

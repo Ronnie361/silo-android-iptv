@@ -507,12 +507,7 @@ fun IptvTvSettingsScreen(
                                     subtitle = "Adds a Live TV | Movies | Series switcher inside Live TV (Xtream & M3U VOD)",
                                     checked = state.settings.vodEnabled,
                                     onToggle = { enabled ->
-                                        scope.launch {
-                                            settingsStore.setVodEnabled(enabled)
-                                            if (enabled) {
-                                                vodViewModel?.refreshVodCatalogNow()
-                                            }
-                                        }
+                                        scope.launch { settingsStore.setVodEnabled(enabled) }
                                     },
                                 )
                                 if (state.settings.vodEnabled) {
@@ -520,8 +515,12 @@ fun IptvTvSettingsScreen(
                                     SettingsValueRow(
                                         title = "Refresh Movies & Series catalog",
                                         subtitle = "Sync VOD library from your active IPTV provider",
-                                        value = if (vodState?.isSyncing == true) "Syncing…" else "Sync now",
-                                        onClick = { vodViewModel?.refreshVodCatalogNow() },
+                                        value = if (vodState?.isSyncing == true) (vodState.syncMessage ?: "Syncing…") else "Sync now",
+                                        onClick = {
+                                            if (vodState?.isSyncing != true) {
+                                                vodViewModel?.refreshVodCatalogNow()
+                                            }
+                                        },
                                     )
                                 }
                                 SettingsToggleRow(

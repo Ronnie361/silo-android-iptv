@@ -2,6 +2,7 @@ package org.siloserver.silo.iptv.repository
 
 import android.content.Context
 import io.ktor.client.HttpClient
+import kotlinx.coroutines.CancellationException
 import org.siloserver.silo.iptv.createIptvKtorClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -151,6 +152,16 @@ class IptvRepository(
 
     private val _vodSyncMessage = MutableStateFlow<String?>(null)
     val vodSyncMessage: StateFlow<String?> = _vodSyncMessage.asStateFlow()
+
+    private val _vodSyncError = MutableStateFlow<String?>(null)
+    val vodSyncError: StateFlow<String?> = _vodSyncError.asStateFlow()
+
+    private val vodOkHttpClient: OkHttpClient by lazy {
+        okHttpClient.newBuilder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(120, TimeUnit.SECONDS)
+            .build()
+    }
 
     val activeSiloAccount: Flow<SiloAccountIdentity> = accountScopeProvider.activeIdentity
         .onEach { identity ->
@@ -882,6 +893,7 @@ class IptvRepository(
 
         var firstError: Throwable? = null
         _vodSyncing.value = true
+        _vodSyncError.value = null
         try {
             for (acc in scopedAccounts) {
                 val res = syncVodForAccount(acc.id, force = force)
@@ -889,7 +901,12 @@ class IptvRepository(
                     firstError = res.exceptionOrNull()
                 }
             }
-            if (firstError != null) Result.failure(firstError) else Result.success(Unit)
+            if (firstError != null) {
+                _vodSyncError.value = firstError.message ?: "Failed to sync IPTV VOD"
+                Result.failure(firstError)
+            } else {
+                Result.success(Unit)
+            }
         } finally {
             _vodSyncing.value = false
             _vodSyncMessage.value = null
@@ -918,8 +935,10 @@ class IptvRepository(
                 val latest = db.accountDao().getById(accountId) ?: acc
                 db.accountDao().upsert(latest.copy(lastVodSyncMs = clockMs()))
                 Result.success(Unit)
-            } catch (e: Exception) {
-                Result.failure(e)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Result.failure(t)
             }
         }
     }
@@ -930,7 +949,8 @@ class IptvRepository(
 
         val allCategories = mutableListOf<IptvVodCategoryEntity>()
 
-        // 1. Movies
+        // 1. Movie categories (small JSON)
+        _vodSyncMessage.value = "Fetching movie categories…"
         val vodCatRes = xtreamClient.getVodCategories(account.id, creds)
         val rawVodCats = (vodCatRes as? XtreamResult.Success)?.data.orEmpty()
         val movieCatEntities = rawVodCats.mapIndexed { idx, cat ->
@@ -946,29 +966,37 @@ class IptvRepository(
         allCategories.addAll(movieCatEntities)
         val adultMovieCatIds = movieCatEntities.filter { it.isAdult }.mapTo(HashSet()) { it.categoryId }
 
-        val vodStreamsRes = xtreamClient.getVodStreams(account.id, creds, categoryId = null)
-        if (vodStreamsRes is XtreamResult.Success) {
-            val movieEntities = vodStreamsRes.data.mapIndexed { idx, m ->
-                val catId = m.categoryId ?: "uncategorized"
-                IptvVodMovieEntity(
-                    accountId = account.id,
-                    itemKey = "xt_vod:${m.streamId}",
-                    streamId = m.streamId,
-                    name = m.name,
-                    categoryId = catId,
-                    containerExtension = m.containerExtension,
-                    streamUrl = null,
-                    posterUrl = m.iconUrl,
-                    rating = m.rating,
-                    addedEpochMs = m.addedEpochMs,
-                    isAdult = m.isAdult || catId in adultMovieCatIds || IptvAdultDetector.isLikelyAdult(m.name),
-                    sortOrder = idx,
-                )
+        // 2. Movie catalog — streamed directly to disk & parsed in O(1) RAM via JsonReader
+        _vodSyncMessage.value = "Downloading movies catalog…"
+        val moviesFile = downloadXtreamEndpointToTempFile(
+            accountId = account.id,
+            endpoint = XtreamEndpoint.VodStreams(null),
+            creds = creds,
+            prefix = "iptv_vod_movies_",
+        )
+        if (moviesFile != null) {
+            try {
+                db.vodMovieDao().deleteByAccount(account.id)
+                FileInputStream(moviesFile).use { fis ->
+                    XtreamVodStreamParser.parseVodMovies(
+                        inputStream = fis,
+                        accountId = account.id,
+                        adultCategoryIds = adultMovieCatIds,
+                        batchSize = 500,
+                    ) { batch, totalSoFar ->
+                        db.vodMovieDao().upsertBatch(batch)
+                        if (totalSoFar % 2_000 == 0 || totalSoFar <= 500) {
+                            _vodSyncMessage.value = "Saving movies ($totalSoFar)…"
+                        }
+                    }
+                }
+            } finally {
+                moviesFile.delete()
             }
-            db.vodMovieDao().replaceForAccount(account.id, movieEntities)
         }
 
-        // 2. Series
+        // 3. Series categories (small JSON)
+        _vodSyncMessage.value = "Fetching series categories…"
         val seriesCatRes = xtreamClient.getSeriesCategories(account.id, creds)
         val rawSeriesCats = (seriesCatRes as? XtreamResult.Success)?.data.orEmpty()
         val seriesCatEntities = rawSeriesCats.mapIndexed { idx, cat ->
@@ -984,31 +1012,77 @@ class IptvRepository(
         allCategories.addAll(seriesCatEntities)
         val adultSeriesCatIds = seriesCatEntities.filter { it.isAdult }.mapTo(HashSet()) { it.categoryId }
 
-        val seriesListRes = xtreamClient.getSeriesList(account.id, creds, categoryId = null)
-        if (seriesListRes is XtreamResult.Success) {
-            val seriesEntities = seriesListRes.data.mapIndexed { idx, s ->
-                val catId = s.categoryId ?: "uncategorized"
-                IptvVodSeriesEntity(
-                    accountId = account.id,
-                    itemKey = "xt_ser:${s.seriesId}",
-                    seriesId = s.seriesId,
-                    name = s.name,
-                    categoryId = catId,
-                    posterUrl = s.coverUrl,
-                    backdropUrl = s.backdropUrl,
-                    plot = s.plot,
-                    genre = s.genre,
-                    releaseDate = s.releaseDate,
-                    rating = s.rating,
-                    lastModifiedMs = s.lastModifiedMs,
-                    isAdult = s.isAdult || catId in adultSeriesCatIds || IptvAdultDetector.isLikelyAdult(s.name),
-                    sortOrder = idx,
-                )
+        // 4. Series catalog — streamed directly to disk & parsed in O(1) RAM via JsonReader
+        _vodSyncMessage.value = "Downloading series catalog…"
+        val seriesFile = downloadXtreamEndpointToTempFile(
+            accountId = account.id,
+            endpoint = XtreamEndpoint.SeriesList(null),
+            creds = creds,
+            prefix = "iptv_vod_series_",
+        )
+        if (seriesFile != null) {
+            try {
+                db.vodSeriesDao().deleteByAccount(account.id)
+                FileInputStream(seriesFile).use { fis ->
+                    XtreamVodStreamParser.parseSeries(
+                        inputStream = fis,
+                        accountId = account.id,
+                        adultCategoryIds = adultSeriesCatIds,
+                        batchSize = 500,
+                    ) { batch, totalSoFar ->
+                        db.vodSeriesDao().upsertBatch(batch)
+                        if (totalSoFar % 2_000 == 0 || totalSoFar <= 500) {
+                            _vodSyncMessage.value = "Saving series ($totalSoFar)…"
+                        }
+                    }
+                }
+            } finally {
+                seriesFile.delete()
             }
-            db.vodSeriesDao().replaceForAccount(account.id, seriesEntities)
         }
 
         db.vodCategoryDao().replaceForAccount(account.id, allCategories)
+    }
+
+    private suspend fun downloadXtreamEndpointToTempFile(
+        accountId: String,
+        endpoint: XtreamEndpoint,
+        creds: XtreamCredentials,
+        prefix: String,
+    ): File? {
+        val url = endpoint.buildUrl(creds)
+        val started = clockMs()
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", cachedUserAgent)
+            .build()
+        val tempFile = File.createTempFile(prefix, ".json", context.cacheDir)
+        return try {
+            vodOkHttpClient.newCall(request).execute().use { response ->
+                val code = response.code
+                val body = response.body
+                if (code !in 200..299 || body == null) {
+                    logRequest(IptvRequestMetric(accountId, endpoint.logName, code, 0L, clockMs() - started, "HTTP $code"))
+                    tempFile.delete()
+                    return null
+                }
+                var bytes = 0L
+                body.byteStream().use { input ->
+                    FileOutputStream(tempFile).use { output ->
+                        bytes = input.copyTo(output, bufferSize = 32 * 1024)
+                    }
+                }
+                logRequest(IptvRequestMetric(accountId, endpoint.logName, code, bytes, clockMs() - started))
+            }
+            tempFile
+        } catch (ce: CancellationException) {
+            tempFile.delete()
+            throw ce
+        } catch (t: Throwable) {
+            logRequest(IptvRequestMetric(accountId, endpoint.logName, 0, 0L, clockMs() - started, t.message))
+            tempFile.delete()
+            throw t
+        }
     }
 
     private suspend fun syncM3uVodOnly(account: IptvAccountEntity) {
