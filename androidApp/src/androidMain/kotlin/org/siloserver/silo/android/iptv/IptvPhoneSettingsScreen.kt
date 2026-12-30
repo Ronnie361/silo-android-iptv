@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -32,6 +33,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -58,6 +60,7 @@ import org.siloserver.silo.iptv.IptvProgram
 import org.siloserver.silo.iptv.IptvStreamFormat
 import org.siloserver.silo.iptv.repository.IptvSearchResult
 import org.siloserver.silo.iptv.store.IptvSettings
+import org.siloserver.silo.iptv.sync.IptvCloudSyncStatus
 import org.siloserver.silo.iptv.ui.IptvDesignTokens
 import org.siloserver.silo.iptv.viewmodel.IptvGuideUiState
 import org.siloserver.silo.iptv.viewmodel.IptvGuideViewModel
@@ -78,6 +81,8 @@ fun IptvPhoneSettingsScreen(
     var showSendToTvDialog by remember { mutableStateOf(false) }
     var showExportBackupDialog by remember { mutableStateOf(false) }
     var showImportBackupDialog by remember { mutableStateOf(false) }
+    var showCloudSyncUrlDialog by remember { mutableStateOf(false) }
+    val cloudState by viewModel.cloudSyncState.collectAsState()
 
     Column(
         modifier = Modifier
@@ -173,6 +178,43 @@ fun IptvPhoneSettingsScreen(
                             onClick = { addFormMode = IptvAccountType.M3U },
                             modifier = Modifier.weight(1f),
                         ) { Text("+ M3U URL", color = Color.White) }
+                    }
+                }
+
+                item {
+                    PhoneSectionHeader("CLOUD SYNC (SELF-HOSTED)")
+                    PhoneSettingsCard {
+                        PhoneToggleItem(
+                            title = "Auto-sync IPTV across devices",
+                            checked = state.settings.cloudSyncEnabled,
+                            onChange = { enabled ->
+                                scope.launch {
+                                    settingsStore.setCloudSyncEnabled(enabled)
+                                    if (enabled) viewModel.syncCloudNow()
+                                }
+                            },
+                        )
+                        PhoneClickItem(
+                            title = "Sync status",
+                            value = when (cloudState.status) {
+                                IptvCloudSyncStatus.SYNCING -> "Syncing…"
+                                IptvCloudSyncStatus.SYNCED -> cloudState.message ?: "Synced"
+                                IptvCloudSyncStatus.ERROR -> cloudState.message ?: "Error"
+                                IptvCloudSyncStatus.NOT_CONFIGURED -> "Companion not detected"
+                                IptvCloudSyncStatus.IDLE -> "Ready"
+                            },
+                            onClick = { viewModel.syncCloudNow() },
+                        )
+                        PhoneClickItem(
+                            title = "Sync Now",
+                            value = if (cloudState.status == IptvCloudSyncStatus.SYNCING) "Syncing…" else "Pull / Push",
+                            onClick = { viewModel.syncCloudNow() },
+                        )
+                        PhoneClickItem(
+                            title = "Companion Server URL",
+                            value = state.settings.cloudSyncCustomUrl.ifBlank { "Auto (/api/iptv-sync)" },
+                            onClick = { showCloudSyncUrlDialog = true },
+                        )
                     }
                 }
 
@@ -329,6 +371,56 @@ fun IptvPhoneSettingsScreen(
     }
     if (showImportBackupDialog) {
         PhoneImportBackupDialog(viewModel = viewModel, onDismiss = { showImportBackupDialog = false })
+    }
+    if (showCloudSyncUrlDialog) {
+        var urlDraft by remember(state.settings.cloudSyncCustomUrl) { mutableStateOf(state.settings.cloudSyncCustomUrl) }
+        AlertDialog(
+            onDismissRequest = { showCloudSyncUrlDialog = false },
+            containerColor = IptvDesignTokens.BgBottom,
+            title = { Text("Self-Hosted Sync URL", color = Color.White, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Leave blank to automatically use <Your Silo Server>/api/iptv-sync, or enter a custom companion URL (e.g. https://iptv-sync.yourdomain.com).",
+                        color = IptvDesignTokens.TextSecondary,
+                        fontSize = 12.sp,
+                    )
+                    OutlinedTextField(
+                        value = urlDraft,
+                        onValueChange = { urlDraft = it },
+                        label = { Text("Companion URL (optional)") },
+                        placeholder = { Text("https://iptv-sync.yourdomain.com") },
+                        singleLine = true,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = Color.White,
+                            unfocusedTextColor = Color.White,
+                            focusedBorderColor = Color.White,
+                            unfocusedBorderColor = IptvDesignTokens.BorderSubtle,
+                            focusedLabelColor = Color.White,
+                            unfocusedLabelColor = IptvDesignTokens.TextTertiary,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        scope.launch {
+                            settingsStore.setCloudSyncCustomUrl(urlDraft)
+                            showCloudSyncUrlDialog = false
+                            viewModel.syncCloudNow()
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = IptvDesignTokens.FocusFg),
+                ) { Text("Save & Sync") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCloudSyncUrlDialog = false }) {
+                    Text("Cancel", color = IptvDesignTokens.TextSecondary)
+                }
+            },
+        )
     }
 }
 

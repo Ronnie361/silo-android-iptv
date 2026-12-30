@@ -73,6 +73,7 @@ import org.siloserver.silo.iptv.IptvBufferSize
 import org.siloserver.silo.iptv.IptvGuideTimeline
 import org.siloserver.silo.iptv.IptvStreamFormat
 import org.siloserver.silo.iptv.store.IptvSettings
+import org.siloserver.silo.iptv.sync.IptvCloudSyncStatus
 import org.siloserver.silo.iptv.ui.IptvDesignTokens
 import org.siloserver.silo.iptv.viewmodel.IptvGuideUiState
 import org.siloserver.silo.iptv.viewmodel.IptvGuideViewModel
@@ -108,7 +109,9 @@ fun IptvTvSettingsScreen(
     var showAddXtreamForm by remember { mutableStateOf(false) }
     var showAddM3uForm by remember { mutableStateOf(false) }
     var showPinEditor by remember { mutableStateOf(false) }
+    var showCloudSyncUrlEditor by remember { mutableStateOf(false) }
     var activeLanSyncMode by remember { mutableStateOf<TvLanSyncMode?>(null) }
+    val cloudState by viewModel.cloudSyncState.collectAsState()
     val firstSectionFocusRequester = remember { FocusRequester() }
 
     LaunchedEffect(Unit) {
@@ -124,6 +127,7 @@ fun IptvTvSettingsScreen(
             showAddXtreamForm -> showAddXtreamForm = false
             showAddM3uForm -> showAddM3uForm = false
             showPinEditor -> showPinEditor = false
+            showCloudSyncUrlEditor -> showCloudSyncUrlEditor = false
             else -> onBack()
         }
     }
@@ -193,6 +197,7 @@ fun IptvTvSettingsScreen(
                             showAddXtreamForm = false
                             showAddM3uForm = false
                             showPinEditor = false
+                            showCloudSyncUrlEditor = false
                             activeLanSyncMode = null
                         },
                     )
@@ -272,6 +277,22 @@ fun IptvTvSettingsScreen(
                         }
                     }
 
+                    showCloudSyncUrlEditor -> {
+                        item {
+                            TvCloudSyncUrlEditorCard(
+                                currentUrl = state.settings.cloudSyncCustomUrl,
+                                onSave = { newUrl ->
+                                    scope.launch {
+                                        settingsStore.setCloudSyncCustomUrl(newUrl)
+                                        showCloudSyncUrlEditor = false
+                                        viewModel.syncCloudNow()
+                                    }
+                                },
+                                onCancel = { showCloudSyncUrlEditor = false },
+                            )
+                        }
+                    }
+
                     selectedSection == SettingsSection.ACCOUNTS -> {
                         if (state.activeSiloAccount.displayLabel.isNotBlank()) {
                             item {
@@ -308,6 +329,41 @@ fun IptvTvSettingsScreen(
                                     label = "Add M3U Playlist",
                                     modifier = Modifier.weight(1f),
                                     onClick = { showAddM3uForm = true },
+                                )
+                            }
+                        }
+
+                        item {
+                            SettingsGroupCaption("CLOUD SYNC (SELF-HOSTED)")
+                            SettingsCard {
+                                SettingsToggleRow(
+                                    title = "Auto-sync IPTV across devices",
+                                    subtitle = "Encrypts & syncs providers via your self-hosted Silo companion using your Silo login",
+                                    checked = state.settings.cloudSyncEnabled,
+                                    onToggle = { enabled ->
+                                        scope.launch {
+                                            settingsStore.setCloudSyncEnabled(enabled)
+                                            if (enabled) viewModel.syncCloudNow()
+                                        }
+                                    },
+                                )
+                                SettingsValueRow(
+                                    title = "Sync Now",
+                                    subtitle = when (cloudState.status) {
+                                        IptvCloudSyncStatus.SYNCING -> "Syncing encrypted vault…"
+                                        IptvCloudSyncStatus.SYNCED -> cloudState.message ?: "Synced"
+                                        IptvCloudSyncStatus.ERROR -> cloudState.message ?: "Sync failed"
+                                        IptvCloudSyncStatus.NOT_CONFIGURED -> "Companion not detected on server"
+                                        IptvCloudSyncStatus.IDLE -> "Ready"
+                                    },
+                                    value = if (cloudState.status == IptvCloudSyncStatus.SYNCING) "Syncing…" else "Sync",
+                                    onClick = { viewModel.syncCloudNow() },
+                                )
+                                SettingsValueRow(
+                                    title = "Companion Server URL",
+                                    subtitle = "Blank = auto-discover <Your Silo Server>/api/iptv-sync",
+                                    value = state.settings.cloudSyncCustomUrl.ifBlank { "Auto" },
+                                    onClick = { showCloudSyncUrlEditor = true },
                                 )
                             }
                         }
@@ -579,6 +635,42 @@ fun IptvTvSettingsScreen(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun TvCloudSyncUrlEditorCard(
+    currentUrl: String,
+    onSave: (String) -> Unit,
+    onCancel: () -> Unit,
+) {
+    var draft by remember(currentUrl) { mutableStateOf(currentUrl) }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(IptvDesignTokens.Surface1)
+            .border(0.5.dp, IptvDesignTokens.BorderSubtle, RoundedCornerShape(12.dp))
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text("Self-Hosted Sync Companion URL", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+        Text(
+            "Leave blank to automatically use <Your Silo Server>/api/iptv-sync, or enter a custom URL (e.g. https://iptv-sync.yourdomain.com).",
+            color = IptvDesignTokens.TextSecondary,
+            fontSize = 11.sp,
+        )
+        TvInputField(
+            label = "Companion URL (optional)",
+            value = draft,
+            placeholder = "https://iptv-sync.yourdomain.com",
+            onValueChange = { draft = it },
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            IptvTvPillButton("Save & Sync", emphasized = true) { onSave(draft) }
+            IptvTvPillButton("Use Auto") { onSave("") }
+            IptvTvPillButton("Cancel") { onCancel() }
         }
     }
 }

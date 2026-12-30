@@ -43,6 +43,8 @@ data class IptvSettings(
     val hideLockedChannelsInGuide: Boolean = true,
     val hasParentalPin: Boolean = false,
     val vodEnabled: Boolean = false,
+    val cloudSyncEnabled: Boolean = true,
+    val cloudSyncCustomUrl: String = "",
 ) {
     companion object {
         const val DEFAULT_USER_AGENT = "Silo/1.0"
@@ -81,6 +83,8 @@ class IptvSettingsStore(context: Context) {
         val HIDE_LOCKED = booleanPreferencesKey("iptv_hide_locked")
         val PARENTAL_PIN_HASH = stringPreferencesKey("iptv_parental_pin_hash")
         val VOD_ENABLED = booleanPreferencesKey("iptv_vod_enabled")
+        val CLOUD_SYNC_ENABLED = booleanPreferencesKey("iptv_cloud_sync_enabled")
+        val CLOUD_SYNC_CUSTOM_URL = stringPreferencesKey("iptv_cloud_sync_custom_url")
     }
 
     val settings: Flow<IptvSettings> = dataStore.data.map { p ->
@@ -109,6 +113,8 @@ class IptvSettingsStore(context: Context) {
             hideLockedChannelsInGuide = p[Keys.HIDE_LOCKED] ?: true,
             hasParentalPin = !p[Keys.PARENTAL_PIN_HASH].isNullOrBlank(),
             vodEnabled = p[Keys.VOD_ENABLED] ?: false,
+            cloudSyncEnabled = p[Keys.CLOUD_SYNC_ENABLED] ?: true,
+            cloudSyncCustomUrl = p[Keys.CLOUD_SYNC_CUSTOM_URL]?.trim().orEmpty(),
         )
     }
 
@@ -192,6 +198,14 @@ class IptvSettingsStore(context: Context) {
 
     suspend fun setVodEnabled(enabled: Boolean) {
         dataStore.edit { it[Keys.VOD_ENABLED] = enabled }
+    }
+
+    suspend fun setCloudSyncEnabled(enabled: Boolean) {
+        dataStore.edit { it[Keys.CLOUD_SYNC_ENABLED] = enabled }
+    }
+
+    suspend fun setCloudSyncCustomUrl(url: String) {
+        dataStore.edit { it[Keys.CLOUD_SYNC_CUSTOM_URL] = url.trim().trimEnd('/') }
     }
 
     suspend fun setParentalPin(pin: String?) {

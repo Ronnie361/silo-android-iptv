@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -28,6 +29,8 @@ import org.siloserver.silo.iptv.repository.IptvRepository
 import org.siloserver.silo.iptv.repository.IptvSearchResult
 import org.siloserver.silo.iptv.repository.IptvSyncStatus
 import org.siloserver.silo.iptv.store.IptvSettings
+import org.siloserver.silo.iptv.sync.IptvCloudSyncClient
+import org.siloserver.silo.iptv.sync.IptvCloudSyncUiState
 
 enum class IptvGuideMode {
     SIDEBAR,
@@ -107,7 +110,13 @@ data class IptvGuideUiState(
  */
 class IptvGuideViewModel(
     val repository: IptvRepository,
+    val cloudSyncClient: IptvCloudSyncClient? = null,
 ) : ViewModel() {
+
+    val cloudSyncState: StateFlow<IptvCloudSyncUiState> =
+        cloudSyncClient?.state ?: MutableStateFlow(IptvCloudSyncUiState()).asStateFlow()
+
+    private var cloudPushJob: Job? = null
 
     private val _selectedCategoryId = MutableStateFlow<String?>(null)
     private val _filterChip = MutableStateFlow(IptvFilterChip.ALL)
@@ -423,6 +432,18 @@ class IptvGuideViewModel(
         viewModelScope.launch {
             repository.syncIfDue()
         }
+        // Self-hosted cloud sync: auto-pull whenever a signed-in Silo account becomes active
+        if (cloudSyncClient != null) {
+            viewModelScope.launch {
+                repository.activeSiloAccount
+                    .distinctUntilChanged()
+                    .collect { identity ->
+                        if (identity.isSignedIn) {
+                            cloudSyncClient.syncOnSignInOrLaunch(manual = false)
+                        }
+                    }
+            }
+        }
         // Load initial top-of-list EPG slice when category or day changes
         viewModelScope.launch {
             uiState.collect { st ->
@@ -578,6 +599,7 @@ class IptvGuideViewModel(
     fun toggleFavorite(channel: IptvChannel) {
         viewModelScope.launch {
             repository.toggleFavorite(channel)
+            scheduleCloudPush()
         }
     }
 
@@ -598,7 +620,10 @@ class IptvGuideViewModel(
     ) {
         viewModelScope.launch {
             val res = repository.addXtreamAccount(name, serverUrl, username, password, customEpgUrl)
-            res.onSuccess { showBanner("Added ${it.name}") }
+            res.onSuccess {
+                showBanner("Added ${it.name}")
+                scheduleCloudPush(delayMs = 200L)
+            }
             onDone(res)
         }
     }
@@ -611,7 +636,10 @@ class IptvGuideViewModel(
     ) {
         viewModelScope.launch {
             val res = repository.addM3uAccount(name, playlistUrl, epgUrl)
-            res.onSuccess { showBanner("Added ${it.name}") }
+            res.onSuccess {
+                showBanner("Added ${it.name}")
+                scheduleCloudPush(delayMs = 200L)
+            }
             onDone(res)
         }
     }
@@ -636,6 +664,37 @@ class IptvGuideViewModel(
         viewModelScope.launch {
             repository.removeAccount(accountId)
             showBanner("Account removed")
+            scheduleCloudPush(delayMs = 200L)
+        }
+    }
+
+    fun syncCloudNow() {
+        val client = cloudSyncClient ?: return
+        viewModelScope.launch {
+            val res = client.syncOnSignInOrLaunch(manual = true)
+            res.onFailure { showBanner(it.message ?: "Cloud sync failed") }
+                .onSuccess { count ->
+                    val msg = client.state.value.message
+                    showBanner(msg ?: if (count > 0) "Synced $count provider(s)" else "Cloud sync complete")
+                }
+        }
+    }
+
+    fun pushCloudNow() {
+        val client = cloudSyncClient ?: return
+        viewModelScope.launch {
+            val res = client.pushLocalChangesIfEnabled(manual = true)
+            res.onFailure { showBanner(it.message ?: "Cloud upload failed") }
+                .onSuccess { showBanner(client.state.value.message ?: "Uploaded encrypted vault") }
+        }
+    }
+
+    fun scheduleCloudPush(delayMs: Long = 1_200L) {
+        val client = cloudSyncClient ?: return
+        cloudPushJob?.cancel()
+        cloudPushJob = viewModelScope.launch {
+            if (delayMs > 0L) delay(delayMs)
+            client.pushLocalChangesIfEnabled(manual = false)
         }
     }
 

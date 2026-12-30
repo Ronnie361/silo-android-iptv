@@ -19,17 +19,19 @@ import org.siloserver.silo.network.ServerRegistry
 data class SiloAccountIdentity(
     val key: String = "",
     val displayLabel: String = "",
+    val serverUrl: String = "",
 ) {
     val isSignedIn: Boolean get() = key.isNotEmpty()
 }
 
 class SiloIptvAccountScopeProvider(
     private val serverRegistry: ServerRegistry?,
+    private val fixedIdentity: SiloAccountIdentity? = null,
 ) {
-    val activeIdentity: Flow<SiloAccountIdentity> = if (serverRegistry == null) {
-        flowOf(SiloAccountIdentity())
-    } else {
-        combine(
+    val activeIdentity: Flow<SiloAccountIdentity> = when {
+        fixedIdentity != null -> flowOf(fixedIdentity)
+        serverRegistry == null -> flowOf(SiloAccountIdentity())
+        else -> combine(
             serverRegistry.activeEntry,
             serverRegistry.activeAccount,
         ) { entry, account ->
@@ -37,12 +39,11 @@ class SiloIptvAccountScopeProvider(
         }.distinctUntilChanged()
     }
 
-    fun currentIdentity(): SiloAccountIdentity =
-        if (serverRegistry == null) {
-            SiloAccountIdentity()
-        } else {
-            resolveIdentity(serverRegistry.activeEntry.value, serverRegistry.activeAccount.value)
-        }
+    fun currentIdentity(): SiloAccountIdentity = when {
+        fixedIdentity != null -> fixedIdentity
+        serverRegistry == null -> SiloAccountIdentity()
+        else -> resolveIdentity(serverRegistry.activeEntry.value, serverRegistry.activeAccount.value)
+    }
 
     companion object {
         internal fun resolveIdentity(
@@ -71,7 +72,8 @@ class SiloIptvAccountScopeProvider(
                 ?: entry?.url?.removePrefix("https://")?.removePrefix("http://")?.trimEnd('/')
             val userLabel = account?.username?.trim()?.takeIf { it.isNotEmpty() }
             val display = listOfNotNull(userLabel, serverLabel).joinToString(" @ ")
-            return SiloAccountIdentity(key = key, displayLabel = display)
+            val cleanServerUrl = entry?.url?.trim()?.trimEnd('/').orEmpty()
+            return SiloAccountIdentity(key = key, displayLabel = display, serverUrl = cleanServerUrl)
         }
 
         private fun normalizeServerOrigin(rawUrl: String?): String? {

@@ -11,9 +11,11 @@ import org.siloserver.silo.iptv.repository.IptvRepository
 import org.siloserver.silo.iptv.store.IptvSettingsStore
 import org.siloserver.silo.common.player.ExoBackBufferStore
 import org.siloserver.silo.iptv.SiloIptvAccountScopeProvider
+import org.siloserver.silo.iptv.sync.IptvCloudSyncClient
 import org.siloserver.silo.iptv.viewmodel.IptvGuideViewModel
 import org.siloserver.silo.iptv.viewmodel.IptvVodViewModel
 import org.siloserver.silo.network.ServerRegistry
+import org.siloserver.silo.network.TokenManager
 
 /**
  * Isolated Koin DI module for Live TV / IPTV & ExoPlayer rewind back-buffer preferences.
@@ -35,12 +37,19 @@ val iptvModule = module {
         )
     }
     single {
+        IptvCloudSyncClient(
+            repository = get(),
+            accountScopeProvider = get(),
+            accessTokenProvider = { getOrNull<TokenManager>()?.getAccessToken() },
+        )
+    }
+    single {
         IptvPlayerController(
             context = androidContext(),
             repository = get(),
             backBufferStore = get(),
         )
     }
-    viewModel { IptvGuideViewModel(repository = get()) }
+    viewModel { IptvGuideViewModel(repository = get(), cloudSyncClient = get()) }
     viewModel { IptvVodViewModel(repository = get()) }
 }

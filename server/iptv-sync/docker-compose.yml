@@ -1,0 +1,23 @@
+services:
+  silo-iptv-sync:
+    build: .
+    container_name: silo-iptv-sync
+    restart: unless-stopped
+    environment:
+      # Point to your Silo Server (internal Docker URL or public HTTPS URL)
+      - SILO_SERVER_URL=https://silo.yourdomain.com
+      - DATA_DIR=/data
+      - PORT=8787
+    volumes:
+      - ./data:/data
+    ports:
+      - "127.0.0.1:8787:8787"
+    # Optional Saltbox / Traefik labels — route /api/iptv-sync on your Silo domain
+    # so EVERY Phone & Android TV auto-syncs with ZERO extra configuration!
+    # labels:
+    #   - "traefik.enable=true"
+    #   - "traefik.http.routers.silo-iptv-sync.rule=Host(`silo.yourdomain.com`) && PathPrefix(`/api/iptv-sync`)"
+    #   - "traefik.http.routers.silo-iptv-sync.entrypoints=websecure"
+    #   - "traefik.http.routers.silo-iptv-sync.tls.certresolver=cloudflare"
+    #   - "traefik.http.routers.silo-iptv-sync.priority=200"
+    #   - "traefik.http.services.silo-iptv-sync.loadbalancer.server.port=8787"

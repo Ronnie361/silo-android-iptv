@@ -19,6 +19,8 @@ import org.siloserver.silo.iptv.epg.XmltvStreamParser
 import org.siloserver.silo.iptv.repository.IptvRepository
 import org.siloserver.silo.iptv.repository.XtreamVodStreamParser
 import org.siloserver.silo.iptv.store.IptvSettingsStore
+import org.siloserver.silo.iptv.sync.IptvCloudSyncClient
+import org.siloserver.silo.iptv.sync.IptvCloudSyncStatus
 import org.siloserver.silo.iptv.sync.IptvLanSyncClient
 import org.siloserver.silo.iptv.sync.IptvLanSyncServer
 import org.siloserver.silo.model.server.AccountEntry
@@ -367,5 +369,115 @@ class IptvCoreUnitTest {
             parsedSeries.addAll(batch.map { "${it.seriesId}:${it.name}:${it.backdropUrl}" })
         }
         assertEquals(listOf("42:Dark:https://img/bg1.jpg"), parsedSeries)
+    }
+
+    @Test
+    fun selfHostedCloudSyncEncryptsPushesAndRestoresOnSecondDevice() = runTest {
+        val storedVault = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        val storedRev = AtomicInteger(0)
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                if (path == "/api/iptv-sync/vault") {
+                    if (request.getHeader("Authorization") != "Bearer silo-jwt-abc") {
+                        return MockResponse().setResponseCode(401).setBody("""{"ok":false,"error":"invalid_silo_token"}""")
+                    }
+                    return when (request.method) {
+                        "GET" -> {
+                            val env = storedVault.get()
+                            if (env == null) {
+                                MockResponse().setResponseCode(404).setBody("""{"ok":false,"error":"vault_not_found"}""")
+                            } else {
+                                MockResponse().setBody("""{"ok":true,"revision":${storedRev.get()},"updatedAtMs":2000,"envelope":$env}""")
+                            }
+                        }
+                        "PUT" -> {
+                            val body = request.body.readUtf8()
+                            assertTrue(!body.contains("super-secret-pw"), "Plaintext password must never leave device!")
+                            val envVal = kotlinx.serialization.json.Json.parseToJsonElement(body)
+                                .let { it as kotlinx.serialization.json.JsonObject }["envelope"].toString()
+                            storedVault.set(envVal)
+                            val rev = storedRev.incrementAndGet()
+                            MockResponse().setBody("""{"ok":true,"revision":$rev,"updatedAtMs":2000}""")
+                        }
+                        "DELETE" -> {
+                            storedVault.set(null)
+                            MockResponse().setBody("""{"ok":true}""")
+                        }
+                        else -> MockResponse().setResponseCode(405)
+                    }
+                }
+                return when {
+                    path.contains("action=get_live_categories") ->
+                        MockResponse().setBody("""[{"category_id":"1","category_name":"Sports"}]""")
+                    path.contains("action=get_live_streams") ->
+                        MockResponse().setBody("""[{"num":1,"name":"Sky Sports","stream_id":1,"category_id":"1"}]""")
+                    path.startsWith("/xmltv.php") -> MockResponse().setBody("""<tv></tv>""")
+                    path.startsWith("/player_api.php") ->
+                        MockResponse().setBody("""{"user_info":{"auth":1,"status":"Active"},"server_info":{"timezone":"UTC"}}""")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val baseUrl = server.url("/").toString().trimEnd('/')
+        val identity = SiloAccountIdentity(
+            key = "silo:srv-uuid-42|user:user-99",
+            displayLabel = "Ronnie @ Home Silo",
+            serverUrl = baseUrl,
+        )
+        val scopeProvider = SiloIptvAccountScopeProvider(null, fixedIdentity = identity)
+        val settingsStore = IptvSettingsStore(context)
+        settingsStore.setCloudSyncEnabled(true)
+        settingsStore.setCloudSyncCustomUrl("")
+
+        // Device A adds an IPTV provider and pushes to self-hosted companion
+        val credsA = InMemoryIptvCredentialStore()
+        val repoA = IptvRepository(
+            context = context,
+            db = db,
+            credentialStore = credsA,
+            settingsStore = settingsStore,
+            accountScopeProvider = scopeProvider,
+        )
+        val added = repoA.addXtreamAccount("Omega", baseUrl, "ronnie", "super-secret-pw").getOrThrow()
+        val cloudA = IptvCloudSyncClient(
+            repository = repoA,
+            accountScopeProvider = scopeProvider,
+            accessTokenProvider = { "silo-jwt-abc" },
+            kdfIterations = 15_000,
+        )
+        assertTrue(cloudA.pushLocalChangesIfEnabled(manual = true).isSuccess)
+        assertEquals(IptvCloudSyncStatus.SYNCED, cloudA.state.value.status)
+        assertEquals(1L, cloudA.state.value.revision)
+
+        // Device B (fresh empty Room DB + empty CredentialStore) signs into the SAME Silo account
+        val dbB = IptvDatabase.createInMemory(context)
+        try {
+            val credsB = InMemoryIptvCredentialStore()
+            val repoB = IptvRepository(
+                context = context,
+                db = dbB,
+                credentialStore = credsB,
+                settingsStore = settingsStore,
+                accountScopeProvider = scopeProvider,
+            )
+            val cloudB = IptvCloudSyncClient(
+                repository = repoB,
+                accountScopeProvider = scopeProvider,
+                accessTokenProvider = { "silo-jwt-abc" },
+                kdfIterations = 15_000,
+            )
+            val pulled = cloudB.syncOnSignInOrLaunch(manual = false)
+            assertTrue(pulled.isSuccess, "Expected Device B sync success, got ${pulled.exceptionOrNull()}")
+            assertEquals(1, pulled.getOrThrow())
+            val restoredAccounts = dbB.accountDao().getBySiloAccount(identity.key)
+            assertEquals(1, restoredAccounts.size)
+            assertEquals("Omega", restoredAccounts[0].name)
+            assertEquals("super-secret-pw", credsB.getPassword(added.id))
+        } finally {
+            dbB.close()
+        }
     }
 }
