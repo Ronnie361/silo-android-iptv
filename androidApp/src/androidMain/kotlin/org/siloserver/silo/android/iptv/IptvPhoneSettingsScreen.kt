@@ -73,6 +73,9 @@ fun IptvPhoneSettingsScreen(
     val scope = rememberCoroutineScope()
     val settingsStore = viewModel.repository.settingsStore
     var addFormMode by remember { mutableStateOf<IptvAccountType?>(null) }
+    var showSendToTvDialog by remember { mutableStateOf(false) }
+    var showExportBackupDialog by remember { mutableStateOf(false) }
+    var showImportBackupDialog by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -106,6 +109,14 @@ fun IptvPhoneSettingsScreen(
             } else {
                 item {
                     PhoneSectionHeader("ACCOUNTS")
+                    if (state.activeSiloAccount.displayLabel.isNotBlank()) {
+                        Text(
+                            text = "Saved under Silo account: ${state.activeSiloAccount.displayLabel}",
+                            color = IptvDesignTokens.TextTertiary,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(start = 4.dp, bottom = 4.dp),
+                        )
+                    }
                 }
                 items(state.accounts, key = { it.id }) { acc ->
                     val isSyncing = acc.id in state.syncStatus.syncingAccountIds
@@ -160,6 +171,39 @@ fun IptvPhoneSettingsScreen(
                             onClick = { addFormMode = IptvAccountType.M3U },
                             modifier = Modifier.weight(1f),
                         ) { Text("+ M3U URL", color = Color.White) }
+                    }
+                }
+
+                item {
+                    PhoneSectionHeader("TV SYNC & ENCRYPTED BACKUP")
+                    PhoneSettingsCard {
+                        PhoneClickItem(
+                            title = "Send to Android TV (Wi-Fi)",
+                            value = if (state.accounts.isEmpty()) "Add provider first" else "Push encrypted",
+                            onClick = {
+                                if (state.accounts.isNotEmpty()) {
+                                    showSendToTvDialog = true
+                                } else {
+                                    viewModel.showBanner("Add an IPTV provider before sending to TV")
+                                }
+                            },
+                        )
+                        PhoneClickItem(
+                            title = "Export Encrypted Backup",
+                            value = ".silo-iptv",
+                            onClick = {
+                                if (state.accounts.isNotEmpty()) {
+                                    showExportBackupDialog = true
+                                } else {
+                                    viewModel.showBanner("No IPTV providers to export yet")
+                                }
+                            },
+                        )
+                        PhoneClickItem(
+                            title = "Import Encrypted Backup",
+                            value = "Restore file",
+                            onClick = { showImportBackupDialog = true },
+                        )
                     }
                 }
 
@@ -249,6 +293,16 @@ fun IptvPhoneSettingsScreen(
             }
         }
     }
+
+    if (showSendToTvDialog) {
+        PhoneSendToTvDialog(viewModel = viewModel, onDismiss = { showSendToTvDialog = false })
+    }
+    if (showExportBackupDialog) {
+        PhoneExportBackupDialog(viewModel = viewModel, onDismiss = { showExportBackupDialog = false })
+    }
+    if (showImportBackupDialog) {
+        PhoneImportBackupDialog(viewModel = viewModel, onDismiss = { showImportBackupDialog = false })
+    }
 }
 
 @Composable
@@ -257,6 +311,7 @@ fun IptvPhoneOnboardingScreen(
     bottomPadding: Dp,
 ) {
     var mode by remember { mutableStateOf(IptvAccountType.XTREAM) }
+    var showImportBackup by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = Modifier
@@ -309,6 +364,18 @@ fun IptvPhoneOnboardingScreen(
         item {
             PhoneAddAccountForm(mode = mode, viewModel = viewModel, onDone = {})
         }
+        item {
+            OutlinedButton(
+                onClick = { showImportBackup = true },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Restore Encrypted Backup (.silo-iptv)", color = Color.White)
+            }
+        }
+    }
+
+    if (showImportBackup) {
+        PhoneImportBackupDialog(viewModel = viewModel, onDismiss = { showImportBackup = false })
     }
 }
 

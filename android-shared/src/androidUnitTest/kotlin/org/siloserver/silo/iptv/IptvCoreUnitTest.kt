@@ -18,6 +18,10 @@ import org.siloserver.silo.iptv.db.IptvProgramEntity
 import org.siloserver.silo.iptv.epg.XmltvStreamParser
 import org.siloserver.silo.iptv.repository.IptvRepository
 import org.siloserver.silo.iptv.store.IptvSettingsStore
+import org.siloserver.silo.iptv.sync.IptvLanSyncClient
+import org.siloserver.silo.iptv.sync.IptvLanSyncServer
+import org.siloserver.silo.model.server.AccountEntry
+import org.siloserver.silo.model.server.ServerEntry
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicInteger
@@ -166,5 +170,66 @@ class IptvCoreUnitTest {
         )
         assertEquals(1, progs.values.flatten().size)
         assertEquals(4, requestCount.get())
+    }
+
+    @Test
+    fun siloAccountIdentitySurvivesSignOutAndIsolatesDifferentUsers() {
+        val srv = ServerEntry(id = "local-1", url = "https://silo.example.com/", fetchedName = "Home Silo", verifiedServerId = "srv-uuid-42")
+        val firstLogin = AccountEntry(localAccountId = "ephemeral-1", serverId = "local-1", serverUserId = "user-99", username = "Ronnie")
+        val secondLoginAfterSignOut = AccountEntry(localAccountId = "ephemeral-2", serverId = "local-1", serverUserId = "user-99", username = "Ronnie")
+        val otherUser = AccountEntry(localAccountId = "ephemeral-3", serverId = "local-1", serverUserId = "user-100", username = "Guest")
+
+        val id1 = SiloIptvAccountScopeProvider.resolveIdentity(srv, firstLogin)
+        val id2 = SiloIptvAccountScopeProvider.resolveIdentity(srv, secondLoginAfterSignOut)
+        val idOther = SiloIptvAccountScopeProvider.resolveIdentity(srv, otherUser)
+
+        assertEquals(id1.key, id2.key)
+        assertEquals("Ronnie @ Home Silo", id1.displayLabel)
+        assertTrue(id1.key != idOther.key)
+    }
+
+    @Test
+    fun encryptedBackupRoundTripAndWrongPassphraseRejection() {
+        val secretJson = """{"version":1,"accounts":[{"id":"a1","username":"u","password":"top-secret-password"}]}"""
+        val encrypted = IptvBackupCrypto.encrypt(secretJson, "MyPass1234", iterations = 15_000)
+
+        assertTrue(IptvBackupCrypto.isEncryptedEnvelope(encrypted))
+        assertTrue(!encrypted.contains("top-secret-password"))
+
+        val ok = IptvBackupCrypto.decrypt(encrypted, "MyPass1234")
+        assertTrue(ok.isSuccess)
+        assertEquals(secretJson, ok.getOrThrow())
+
+        val bad = IptvBackupCrypto.decrypt(encrypted, "WrongPass")
+        assertTrue(bad.isFailure)
+    }
+
+    @Test
+    fun lanSyncServerAndClientTransferEncryptedCredentialsEndToEnd() = runTest {
+        val received = mutableListOf<String>()
+        val lanServer = IptvLanSyncServer(
+            mode = IptvLanSyncServer.Mode.Receive,
+            onEncryptedBackupReceived = { envelope, passphrase ->
+                IptvBackupCrypto.decrypt(envelope, passphrase).map { plain ->
+                    received.add(plain)
+                    2
+                }
+            },
+        )
+        val url = lanServer.start(hostOverride = "127.0.0.1").getOrThrow()
+        try {
+            val payload = """{"version":1,"exportedAtMs":1000,"accounts":[{"id":"x1","name":"Omega","type":"XTREAM","serverUrl":"http://tv.example:8080","username":"alice","password":"pw"}]}"""
+            val pushRes = IptvLanSyncClient.pushEncryptedBackupToTv(url, lanServer.pin, payload)
+            assertTrue(pushRes.isSuccess, "Expected LAN push success, got ${pushRes.exceptionOrNull()}")
+            assertEquals(2, pushRes.getOrThrow())
+            assertEquals(listOf(payload), received)
+
+            val wrongPinRes = IptvLanSyncClient.pushEncryptedBackupToTv(url, "000000", payload)
+            if (lanServer.pin != "000000") {
+                assertTrue(wrongPinRes.isFailure)
+            }
+        } finally {
+            lanServer.stop()
+        }
     }
 }

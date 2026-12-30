@@ -28,6 +28,8 @@ data class IptvAccountEntity(
     val lastError: String? = null,
     val enabled: Boolean = true,
     val createdAtMs: Long = 0L,
+    /** Stable Silo Server + user identity key owning this IPTV account ("" = legacy/unscoped). */
+    val siloAccountKey: String = "",
 )
 
 @Entity(

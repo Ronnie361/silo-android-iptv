@@ -106,6 +106,7 @@ fun IptvTvSettingsScreen(
     var showAddXtreamForm by remember { mutableStateOf(false) }
     var showAddM3uForm by remember { mutableStateOf(false) }
     var showPinEditor by remember { mutableStateOf(false) }
+    var activeLanSyncMode by remember { mutableStateOf<TvLanSyncMode?>(null) }
     val firstSectionFocusRequester = remember { FocusRequester() }
 
     LaunchedEffect(Unit) {
@@ -117,6 +118,7 @@ fun IptvTvSettingsScreen(
 
     BackHandler {
         when {
+            activeLanSyncMode != null -> activeLanSyncMode = null
             showAddXtreamForm -> showAddXtreamForm = false
             showAddM3uForm -> showAddM3uForm = false
             showPinEditor -> showPinEditor = false
@@ -189,6 +191,7 @@ fun IptvTvSettingsScreen(
                             showAddXtreamForm = false
                             showAddM3uForm = false
                             showPinEditor = false
+                            activeLanSyncMode = null
                         },
                     )
                 }
@@ -212,6 +215,17 @@ fun IptvTvSettingsScreen(
                 contentPadding = PaddingValues(bottom = 28.dp),
             ) {
                 when {
+                    activeLanSyncMode != null -> {
+                        item {
+                            IptvTvLanSyncCard(
+                                mode = activeLanSyncMode!!,
+                                siloAccountLabel = state.activeSiloAccount.displayLabel,
+                                viewModel = viewModel,
+                                onDone = { activeLanSyncMode = null },
+                            )
+                        }
+                    }
+
                     showAddXtreamForm -> {
                         item {
                             AddXtreamAccountCard(
@@ -257,6 +271,17 @@ fun IptvTvSettingsScreen(
                     }
 
                     selectedSection == SettingsSection.ACCOUNTS -> {
+                        if (state.activeSiloAccount.displayLabel.isNotBlank()) {
+                            item {
+                                Text(
+                                    text = "IPTV providers are saved with your Silo account (${state.activeSiloAccount.displayLabel}) and persist across sign-out & sign-in.",
+                                    color = IptvDesignTokens.TextTertiary,
+                                    fontSize = 10.sp,
+                                    modifier = Modifier.padding(horizontal = 4.dp),
+                                )
+                            }
+                        }
+
                         items(state.accounts, key = { it.id }) { acc ->
                             val chCount = state.allCategories.filter { it.accountId == acc.id }.size
                             val totalCh = state.visibleChannels.count { it.accountId == acc.id }
@@ -282,6 +307,26 @@ fun IptvTvSettingsScreen(
                                     modifier = Modifier.weight(1f),
                                     onClick = { showAddM3uForm = true },
                                 )
+                            }
+                        }
+
+                        item {
+                            SettingsGroupCaption("PHONE SYNC & ENCRYPTED BACKUP (WI-FI)")
+                            SettingsCard {
+                                SettingsValueRow(
+                                    title = "Receive from Phone (Wi-Fi)",
+                                    subtitle = "Show QR code & PIN to transfer credentials or restore a backup from your phone",
+                                    value = "Open QR",
+                                    onClick = { activeLanSyncMode = TvLanSyncMode.RECEIVE_FROM_PHONE },
+                                )
+                                if (state.accounts.isNotEmpty()) {
+                                    SettingsValueRow(
+                                        title = "Export Encrypted Backup to Phone",
+                                        subtitle = "Download an AES-256 encrypted .silo-iptv backup to your phone over Wi-Fi",
+                                        value = "Open QR",
+                                        onClick = { activeLanSyncMode = TvLanSyncMode.BACKUP_TO_PHONE },
+                                    )
+                                }
                             }
                         }
 
@@ -526,7 +571,8 @@ fun IptvTvEmptyOnboardingScreen(
     onInitialContentFocus: () -> Unit = {},
     onRequestTopMenuFocus: () -> Unit,
 ) {
-    var mode by remember { mutableStateOf(IptvAccountType.XTREAM) }
+    var mode by remember { mutableStateOf<IptvAccountType?>(null) } // null = Phone Wi-Fi Sync (recommended on TV)
+    val state by viewModel.uiState.collectAsState()
     val firstFocusRequester = remember { FocusRequester() }
 
     LaunchedEffect(focusRequest) {
@@ -569,40 +615,52 @@ fun IptvTvEmptyOnboardingScreen(
             Column {
                 Text("Set up Live TV", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
                 Text(
-                    "Connect an Xtream Codes provider or M3U playlist for Live TV & Catch-up.",
+                    "Sync from your phone over Wi-Fi (fastest), or enter an Xtream Codes / M3U login.",
                     color = IptvDesignTokens.TextSecondary,
                     fontSize = 11.sp,
                 )
             }
             Spacer(Modifier.weight(1f))
             IptvTvPillButton(
-                label = "Xtream Codes",
-                emphasized = mode == IptvAccountType.XTREAM,
+                label = "Sync from Phone",
+                emphasized = mode == null,
                 focusRequester = firstFocusRequester,
-            ) { mode = IptvAccountType.XTREAM }
+            ) { mode = null }
+            IptvTvPillButton("Xtream Codes", emphasized = mode == IptvAccountType.XTREAM) { mode = IptvAccountType.XTREAM }
             IptvTvPillButton("M3U Playlist", emphasized = mode == IptvAccountType.M3U) { mode = IptvAccountType.M3U }
         }
 
         Spacer(Modifier.height(16.dp))
 
-        if (mode == IptvAccountType.XTREAM) {
-            AddXtreamAccountCard(
-                onCancel = onRequestTopMenuFocus,
-                onSubmit = { name, url, user, pass, epg, onResult ->
-                    viewModel.addXtreamAccount(name, url, user, pass, epg) { res ->
-                        onResult(res.exceptionOrNull()?.message)
-                    }
-                },
-            )
-        } else {
-            AddM3uAccountCard(
-                onCancel = onRequestTopMenuFocus,
-                onSubmit = { name, url, epg, onResult ->
-                    viewModel.addM3uAccount(name, url, epg) { res ->
-                        onResult(res.exceptionOrNull()?.message)
-                    }
-                },
-            )
+        when (mode) {
+            null -> {
+                IptvTvLanSyncCard(
+                    mode = TvLanSyncMode.RECEIVE_FROM_PHONE,
+                    siloAccountLabel = state.activeSiloAccount.displayLabel,
+                    viewModel = viewModel,
+                    onDone = onRequestTopMenuFocus,
+                )
+            }
+            IptvAccountType.XTREAM -> {
+                AddXtreamAccountCard(
+                    onCancel = onRequestTopMenuFocus,
+                    onSubmit = { name, url, user, pass, epg, onResult ->
+                        viewModel.addXtreamAccount(name, url, user, pass, epg) { res ->
+                            onResult(res.exceptionOrNull()?.message)
+                        }
+                    },
+                )
+            }
+            IptvAccountType.M3U -> {
+                AddM3uAccountCard(
+                    onCancel = onRequestTopMenuFocus,
+                    onSubmit = { name, url, epg, onResult ->
+                        viewModel.addM3uAccount(name, url, epg) { res ->
+                            onResult(res.exceptionOrNull()?.message)
+                        }
+                    },
+                )
+            }
         }
     }
 }

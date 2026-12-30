@@ -12,8 +12,17 @@ interface IptvAccountDao {
     @Query("SELECT * FROM iptv_accounts ORDER BY createdAtMs ASC")
     fun observeAll(): Flow<List<IptvAccountEntity>>
 
+    @Query("SELECT * FROM iptv_accounts WHERE siloAccountKey = :siloAccountKey OR siloAccountKey = '' ORDER BY createdAtMs ASC")
+    fun observeBySiloAccount(siloAccountKey: String): Flow<List<IptvAccountEntity>>
+
     @Query("SELECT * FROM iptv_accounts ORDER BY createdAtMs ASC")
     suspend fun getAll(): List<IptvAccountEntity>
+
+    @Query("SELECT * FROM iptv_accounts WHERE siloAccountKey = :siloAccountKey OR siloAccountKey = '' ORDER BY createdAtMs ASC")
+    suspend fun getBySiloAccount(siloAccountKey: String): List<IptvAccountEntity>
+
+    @Query("UPDATE iptv_accounts SET siloAccountKey = :siloAccountKey WHERE siloAccountKey = ''")
+    suspend fun adoptLegacyAccounts(siloAccountKey: String)
 
     @Query("SELECT * FROM iptv_accounts WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): IptvAccountEntity?

@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 
 /**
  * Isolated Room database for Live TV / IPTV.
@@ -23,7 +25,7 @@ import androidx.room.RoomDatabase
         IptvReminderEntity::class,
         IptvRequestLogEntity::class,
     ],
-    version = 1,
+    version = 2,
     exportSchema = false,
 )
 abstract class IptvDatabase : RoomDatabase() {
@@ -39,8 +41,15 @@ abstract class IptvDatabase : RoomDatabase() {
     companion object {
         const val NAME = "silo_iptv.db"
 
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE iptv_accounts ADD COLUMN siloAccountKey TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         fun create(context: Context): IptvDatabase =
             Room.databaseBuilder(context.applicationContext, IptvDatabase::class.java, NAME)
+                .addMigrations(MIGRATION_1_2)
                 .fallbackToDestructiveMigration(dropAllTables = true)
                 .build()
 

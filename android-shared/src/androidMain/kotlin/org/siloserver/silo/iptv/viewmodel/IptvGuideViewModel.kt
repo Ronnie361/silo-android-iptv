@@ -23,6 +23,7 @@ import org.siloserver.silo.iptv.IptvCustomGroup
 import org.siloserver.silo.iptv.IptvGuideTimeline
 import org.siloserver.silo.iptv.IptvProgram
 import org.siloserver.silo.iptv.IptvReminder
+import org.siloserver.silo.iptv.SiloAccountIdentity
 import org.siloserver.silo.iptv.repository.IptvRepository
 import org.siloserver.silo.iptv.repository.IptvSearchResult
 import org.siloserver.silo.iptv.repository.IptvSyncStatus
@@ -59,6 +60,7 @@ data class IptvGuideHero(
 
 data class IptvGuideUiState(
     val accounts: List<IptvAccount> = emptyList(),
+    val activeSiloAccount: SiloAccountIdentity = SiloAccountIdentity(),
     val settings: IptvSettings = IptvSettings(),
     val syncStatus: IptvSyncStatus = IptvSyncStatus(),
     val requestsLast24h: Int = 0,
@@ -140,6 +142,7 @@ class IptvGuideViewModel(
 
     private data class IndexedLineup(
         val accounts: List<IptvAccount> = emptyList(),
+        val activeSiloAccount: SiloAccountIdentity = SiloAccountIdentity(),
         val categories: List<IptvCategory> = emptyList(),
         val customGroups: List<IptvCustomGroup> = emptyList(),
         val prefs: Map<String, IptvChannelPrefs> = emptyMap(),
@@ -158,6 +161,7 @@ class IptvGuideViewModel(
 
     private data class RepoRaw(
         val accounts: List<IptvAccount>,
+        val activeSiloAccount: SiloAccountIdentity,
         val categories: List<IptvCategory>,
         val channels: List<IptvChannel>,
         val prefs: Map<String, IptvChannelPrefs>,
@@ -171,28 +175,31 @@ class IptvGuideViewModel(
     private val repoRaw = combine(
         combine(
             repository.accounts,
+            repository.activeSiloAccount,
             repository.categories,
             repository.channels,
             repository.channelPrefs,
-            repository.customGroups,
-        ) { accs, cats, chs, prefs, custom -> Tuple5(accs, cats, chs, prefs, custom) },
+        ) { accs, siloAcc, cats, chs, prefs -> Tuple5(accs, siloAcc, cats, chs, prefs) },
         combine(
+            repository.customGroups,
             repository.reminders,
             repository.settingsStore.settings,
             repository.syncStatus,
             repository.observeRequestsLast24h(),
-        ) { rems, settings, sync, reqs -> Tuple4(rems, settings, sync, reqs) },
+        ) { custom, rems, settings, sync, reqs -> Tuple5(custom, rems, settings, sync, reqs) },
     ) { first, second ->
+        val activeIds = first.a.mapTo(HashSet()) { it.id }
         RepoRaw(
             accounts = first.a,
-            categories = first.b,
-            channels = first.c,
-            prefs = first.d,
-            customGroups = first.e,
-            reminders = second.a,
-            settings = second.b,
-            syncStatus = second.c,
-            requests24h = second.d,
+            activeSiloAccount = first.b,
+            categories = first.c.filter { it.accountId in activeIds },
+            channels = first.d.filter { it.accountId in activeIds },
+            prefs = first.e.filterValues { it.accountId in activeIds },
+            customGroups = second.a,
+            reminders = second.b.filter { it.accountId in activeIds },
+            settings = second.c,
+            syncStatus = second.d,
+            requests24h = second.e,
         )
     }
 
@@ -294,6 +301,7 @@ class IptvGuideViewModel(
 
         IndexedLineup(
             accounts = snap.accounts,
+            activeSiloAccount = snap.activeSiloAccount,
             categories = snap.categories,
             customGroups = snap.customGroups,
             prefs = snap.prefs,
@@ -346,6 +354,7 @@ class IptvGuideViewModel(
 
         IptvGuideUiState(
             accounts = lineup.accounts,
+            activeSiloAccount = lineup.activeSiloAccount,
             settings = lineup.settings,
             syncStatus = lineup.syncStatus,
             requestsLast24h = lineup.requests24h,

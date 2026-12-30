@@ -4,11 +4,14 @@ import android.content.Context
 import io.ktor.client.HttpClient
 import org.siloserver.silo.iptv.createIptvKtorClient
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -20,6 +23,7 @@ import org.siloserver.silo.iptv.IptvAccount
 import org.siloserver.silo.iptv.IptvAccountType
 import org.siloserver.silo.iptv.IptvAdultDetector
 import org.siloserver.silo.iptv.IptvBackupAccount
+import org.siloserver.silo.iptv.IptvBackupCrypto
 import org.siloserver.silo.iptv.IptvBackupPayload
 import org.siloserver.silo.iptv.IptvCategory
 import org.siloserver.silo.iptv.IptvChannel
@@ -32,6 +36,8 @@ import org.siloserver.silo.iptv.IptvReminder
 import org.siloserver.silo.iptv.IptvRequestMetric
 import org.siloserver.silo.iptv.IptvStreamFormat
 import org.siloserver.silo.iptv.M3uParser
+import org.siloserver.silo.iptv.SiloAccountIdentity
+import org.siloserver.silo.iptv.SiloIptvAccountScopeProvider
 import org.siloserver.silo.iptv.XtreamClient
 import org.siloserver.silo.iptv.XtreamCredentials
 import org.siloserver.silo.iptv.XtreamEndpoint
@@ -88,11 +94,13 @@ data class IptvSearchResult(
  * - EPG & channel refreshes respect the configured interval (minimum 6h).
  * - Conditional XMLTV GETs via `ETag` / `If-Modified-Since` streamed straight to a temp file.
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class IptvRepository(
     private val context: Context,
     private val db: IptvDatabase,
     private val credentialStore: IptvCredentialStore,
     val settingsStore: IptvSettingsStore,
+    private val accountScopeProvider: SiloIptvAccountScopeProvider = SiloIptvAccountScopeProvider(null),
     private val okHttpClient: OkHttpClient = defaultIptvOkHttpClient(),
     private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) {
@@ -123,8 +131,24 @@ class IptvRepository(
     private val _syncStatus = MutableStateFlow(IptvSyncStatus())
     val syncStatus: StateFlow<IptvSyncStatus> = _syncStatus.asStateFlow()
 
-    val accounts: Flow<List<IptvAccount>> = db.accountDao().observeAll().map { list ->
-        list.map { it.toDomain() }
+    val activeSiloAccount: Flow<SiloAccountIdentity> = accountScopeProvider.activeIdentity
+        .onEach { identity ->
+            if (identity.isSignedIn) {
+                withContext(Dispatchers.IO) {
+                    db.accountDao().adoptLegacyAccounts(identity.key)
+                }
+            }
+        }
+
+    fun currentSiloAccount(): SiloAccountIdentity = accountScopeProvider.currentIdentity()
+
+    val accounts: Flow<List<IptvAccount>> = activeSiloAccount.flatMapLatest { identity ->
+        val flow = if (identity.isSignedIn) {
+            db.accountDao().observeBySiloAccount(identity.key)
+        } else {
+            db.accountDao().observeAll()
+        }
+        flow.map { list -> list.map { it.toDomain() } }
     }
 
     val categories: Flow<List<IptvCategory>> = db.categoryDao().observeAll().map { list ->
@@ -177,6 +201,7 @@ class IptvRepository(
         }
 
         val now = clockMs()
+        val siloKey = accountScopeProvider.currentIdentity().key
         val entity = IptvAccountEntity(
             id = accountId,
             name = name.trim().ifEmpty { creds.serverOrigin.removePrefix("http://").removePrefix("https://") },
@@ -191,6 +216,7 @@ class IptvRepository(
             serverTimeZone = info.serverTimeZone,
             isTrial = info.isTrial,
             createdAtMs = now,
+            siloAccountKey = siloKey,
         )
         credentialStore.setPassword(accountId, creds.password)
         db.accountDao().upsert(entity)
@@ -209,6 +235,7 @@ class IptvRepository(
         }
         val accountId = UUID.randomUUID().toString()
         val now = clockMs()
+        val siloKey = accountScopeProvider.currentIdentity().key
         val entity = IptvAccountEntity(
             id = accountId,
             name = name.trim().ifEmpty { "M3U Playlist" },
@@ -217,6 +244,7 @@ class IptvRepository(
             epgUrl = epgUrl?.trim()?.takeIf { it.isNotEmpty() },
             status = "Active",
             createdAtMs = now,
+            siloAccountKey = siloKey,
         )
         db.accountDao().upsert(entity)
         val syncResult = syncAccountInternal(accountId, force = true, skipAccountInfo = false)
@@ -278,9 +306,19 @@ class IptvRepository(
     suspend fun syncIfDue() = withContext(Dispatchers.IO) {
         val settings = settingsStore.current()
         if (!settings.syncOnLaunch) return@withContext
-        val allAccounts = db.accountDao().getAll().filter { it.enabled }
-        for (acc in allAccounts) {
+        val scopedAccounts = currentScopedAccountEntities().filter { it.enabled }
+        for (acc in scopedAccounts) {
             syncAccountInternal(acc.id, force = false, skipAccountInfo = false)
+        }
+    }
+
+    private suspend fun currentScopedAccountEntities(): List<IptvAccountEntity> {
+        val identity = accountScopeProvider.currentIdentity()
+        return if (identity.isSignedIn) {
+            db.accountDao().adoptLegacyAccounts(identity.key)
+            db.accountDao().getBySiloAccount(identity.key)
+        } else {
+            db.accountDao().getAll()
         }
     }
 
@@ -879,10 +917,12 @@ class IptvRepository(
         return existed
     }
 
-    // --- Backup / Restore JSON ---
+    // --- Backup / Restore JSON (plain + AES-256-GCM encrypted) ---
 
     suspend fun exportBackupJson(includePasswords: Boolean = false): String = withContext(Dispatchers.IO) {
-        val accounts = db.accountDao().getAll().map { acc ->
+        val scopedEntities = currentScopedAccountEntities()
+        val scopedIds = scopedEntities.mapTo(HashSet()) { it.id }
+        val accounts = scopedEntities.map { acc ->
             IptvBackupAccount(
                 id = acc.id,
                 name = acc.name,
@@ -893,9 +933,11 @@ class IptvRepository(
                 password = if (includePasswords) credentialStore.getPassword(acc.id) else null,
             )
         }
-        val prefs = db.channelPrefsDao().getAll().map { it.toDomain() }
+        val prefs = db.channelPrefsDao().getAll()
+            .filter { it.accountId in scopedIds }
+            .map { it.toDomain() }
         val groups = db.customGroupDao().getAll().map { it.toDomain() }
-        val allCats = db.accountDao().getAll().flatMap { db.categoryDao().getByAccount(it.id) }
+        val allCats = scopedEntities.flatMap { db.categoryDao().getByAccount(it.id) }
         val payload = IptvBackupPayload(
             exportedAtMs = clockMs(),
             accounts = accounts,
@@ -908,28 +950,63 @@ class IptvRepository(
         json.encodeToString(payload)
     }
 
-    suspend fun importBackupJson(rawJson: String): Result<Int> = withContext(Dispatchers.IO) {
+    suspend fun exportEncryptedBackup(passphrase: String): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val plain = exportBackupJson(includePasswords = true)
+            IptvBackupCrypto.encrypt(plain, passphrase)
+        }
+    }
+
+    suspend fun importEncryptedBackup(
+        rawContent: String,
+        passphrase: String,
+        syncAfterImport: Boolean = true,
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        val decrypted = if (IptvBackupCrypto.isEncryptedEnvelope(rawContent)) {
+            IptvBackupCrypto.decrypt(rawContent, passphrase).getOrElse { return@withContext Result.failure(it) }
+        } else {
+            rawContent
+        }
+        importBackupJson(decrypted, syncAfterImport = syncAfterImport)
+    }
+
+    suspend fun importBackupJson(rawJson: String, syncAfterImport: Boolean = true): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
             val payload = json.decodeFromString<IptvBackupPayload>(rawJson)
+            require(payload.accounts.isNotEmpty()) { "Backup contains no IPTV providers." }
+            val siloKey = accountScopeProvider.currentIdentity().key
+            val idMap = LinkedHashMap<String, String>()
+
             payload.accounts.forEach { acc ->
+                val existing = db.accountDao().getById(acc.id)
+                val targetId = if (existing != null && siloKey.isNotEmpty() && existing.siloAccountKey.isNotEmpty() && existing.siloAccountKey != siloKey) {
+                    // Another Silo account on this device owns acc.id; derive a deterministic ID for this Silo account
+                    "acc_${stableHash("$siloKey|${acc.type}|${acc.serverUrl}|${acc.username.orEmpty()}")}"
+                } else {
+                    acc.id
+                }
+                idMap[acc.id] = targetId
+
                 val entity = IptvAccountEntity(
-                    id = acc.id,
+                    id = targetId,
                     name = acc.name,
                     type = acc.type.name,
                     serverUrl = acc.serverUrl,
                     epgUrl = acc.epgUrl,
                     username = acc.username,
                     status = "Active",
-                    createdAtMs = clockMs(),
+                    createdAtMs = existing?.takeIf { it.id == targetId }?.createdAtMs ?: clockMs(),
+                    siloAccountKey = siloKey,
                 )
                 db.accountDao().upsert(entity)
-                acc.password?.let { credentialStore.setPassword(acc.id, it) }
+                acc.password?.let { credentialStore.setPassword(targetId, it) }
             }
             if (payload.channelPrefs.isNotEmpty()) {
                 db.channelPrefsDao().upsertAll(
                     payload.channelPrefs.map {
+                        val mappedId = idMap[it.accountId] ?: it.accountId
                         IptvChannelPrefsEntity(
-                            accountId = it.accountId,
+                            accountId = mappedId,
                             channelKey = it.channelKey,
                             isFavorite = it.isFavorite,
                             favoriteOrder = it.favoriteOrder,
@@ -943,6 +1020,31 @@ class IptvRepository(
             }
             payload.customGroups.forEach {
                 db.customGroupDao().upsert(IptvCustomGroupEntity(it.id, it.name, it.sortOrder))
+            }
+
+            if (syncAfterImport) {
+                for (targetId in idMap.values) {
+                    syncAccountInternal(targetId, force = true, skipAccountInfo = false)
+                }
+                // Re-apply saved hidden/locked/order category flags after sync populates categories
+                for (key in payload.hiddenCategoryKeys) {
+                    val parts = key.split('|', limit = 2)
+                    if (parts.size == 2) {
+                        db.categoryDao().setHidden(idMap[parts[0]] ?: parts[0], parts[1], true)
+                    }
+                }
+                for (key in payload.lockedCategoryKeys) {
+                    val parts = key.split('|', limit = 2)
+                    if (parts.size == 2) {
+                        db.categoryDao().setLocked(idMap[parts[0]] ?: parts[0], parts[1], true)
+                    }
+                }
+                for ((key, order) in payload.categoryOrder) {
+                    val parts = key.split('|', limit = 2)
+                    if (parts.size == 2) {
+                        db.categoryDao().setSortOrder(idMap[parts[0]] ?: parts[0], parts[1], order)
+                    }
+                }
             }
             payload.accounts.size
         }
