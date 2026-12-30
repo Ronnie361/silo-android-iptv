@@ -129,9 +129,10 @@ class IptvCloudSyncClient(
                 return@withLock Result.success(0)
             }
 
+            val visibleEndpointUrl = if (hasBakedDefaultUrl && settings.cloudSyncCustomUrl.isBlank()) "" else vaultUrl
             _state.value = _state.value.copy(
                 status = IptvCloudSyncStatus.SYNCING,
-                endpointUrl = vaultUrl,
+                endpointUrl = visibleEndpointUrl,
                 message = "Syncing with cloud…",
             )
 
@@ -159,7 +160,7 @@ class IptvCloudSyncClient(
                                 ).getOrElse { err ->
                                     _state.value = IptvCloudSyncUiState(
                                         status = IptvCloudSyncStatus.ERROR,
-                                        endpointUrl = vaultUrl,
+                                        endpointUrl = visibleEndpointUrl,
                                         message = "Could not decrypt cloud vault: ${err.message}",
                                     )
                                     return@withLock Result.failure(err)
@@ -170,7 +171,7 @@ class IptvCloudSyncClient(
                                 ).getOrElse { err ->
                                     _state.value = IptvCloudSyncUiState(
                                         status = IptvCloudSyncStatus.ERROR,
-                                        endpointUrl = vaultUrl,
+                                        endpointUrl = visibleEndpointUrl,
                                         message = err.message ?: "Failed to restore cloud vault",
                                     )
                                     return@withLock Result.failure(err)
@@ -179,7 +180,7 @@ class IptvCloudSyncClient(
                             lastSyncedRevisionBySiloKey[identity.key] = parsed.revision
                             _state.value = IptvCloudSyncUiState(
                                 status = IptvCloudSyncStatus.SYNCED,
-                                endpointUrl = vaultUrl,
+                                endpointUrl = visibleEndpointUrl,
                                 revision = parsed.revision,
                                 lastSyncedAtMs = clockMs(),
                                 message = if (importedCount > 0) {
@@ -195,11 +196,11 @@ class IptvCloudSyncClient(
                             // Companion server IS online, just no vault stored yet for this user.
                             val localAccounts = repository.accounts.first()
                             if (localAccounts.isNotEmpty()) {
-                                pushVaultLocked(identity, vaultUrl, token)
+                                pushVaultLocked(identity, vaultUrl, visibleEndpointUrl, token)
                             } else {
                                 _state.value = IptvCloudSyncUiState(
                                     status = IptvCloudSyncStatus.SYNCED,
-                                    endpointUrl = vaultUrl,
+                                    endpointUrl = visibleEndpointUrl,
                                     lastSyncedAtMs = clockMs(),
                                     message = "Connected · add an IPTV provider to sync",
                                 )
@@ -210,11 +211,11 @@ class IptvCloudSyncClient(
                         code == 404 || code == 502 || code == 503 -> {
                             _state.value = IptvCloudSyncUiState(
                                 status = IptvCloudSyncStatus.NOT_CONFIGURED,
-                                endpointUrl = vaultUrl,
-                                message = if (manual) "Companion sync server not found at $vaultUrl (HTTP $code)" else "Sync companion not detected",
+                                endpointUrl = visibleEndpointUrl,
+                                message = if (manual) "Cloud sync server unavailable (HTTP $code)" else "Cloud sync unavailable",
                             )
                             if (manual) {
-                                Result.failure(IllegalStateException("Companion sync server not found (HTTP $code)"))
+                                Result.failure(IllegalStateException("Cloud sync server unavailable (HTTP $code)"))
                             } else {
                                 Result.success(0)
                             }
@@ -224,7 +225,7 @@ class IptvCloudSyncClient(
                             val msg = parsed?.error ?: "Cloud sync returned HTTP $code"
                             _state.value = IptvCloudSyncUiState(
                                 status = IptvCloudSyncStatus.ERROR,
-                                endpointUrl = vaultUrl,
+                                endpointUrl = visibleEndpointUrl,
                                 message = msg,
                             )
                             Result.failure(IllegalStateException(msg))
@@ -234,13 +235,13 @@ class IptvCloudSyncClient(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
-                val msg = t.message ?: "Cloud sync unreachable"
+                val safeMsg = "Cloud sync unreachable"
                 _state.value = IptvCloudSyncUiState(
                     status = if (manual) IptvCloudSyncStatus.ERROR else IptvCloudSyncStatus.NOT_CONFIGURED,
-                    endpointUrl = vaultUrl,
-                    message = if (manual) msg else "Sync companion unreachable",
+                    endpointUrl = visibleEndpointUrl,
+                    message = safeMsg,
                 )
-                if (manual) Result.failure(t) else Result.success(0)
+                if (manual) Result.failure(IllegalStateException(safeMsg)) else Result.success(0)
             }
         }
     }
@@ -260,20 +261,22 @@ class IptvCloudSyncClient(
                 ?: return@withLock Result.success(0)
             val token = accessTokenProvider()?.trim()?.takeIf { it.isNotEmpty() }
                 ?: return@withLock Result.success(0)
-            pushVaultLocked(identity, vaultUrl, token, manual = manual)
+            val visibleEndpointUrl = if (hasBakedDefaultUrl && settings.cloudSyncCustomUrl.isBlank()) "" else vaultUrl
+            pushVaultLocked(identity, vaultUrl, visibleEndpointUrl, token, manual = manual)
         }
     }
 
     private suspend fun pushVaultLocked(
         identity: SiloAccountIdentity,
         vaultUrl: String,
+        visibleEndpointUrl: String,
         token: String,
         manual: Boolean = false,
     ): Result<Int> {
         val localAccounts = repository.accounts.first()
         _state.value = _state.value.copy(
             status = IptvCloudSyncStatus.SYNCING,
-            endpointUrl = vaultUrl,
+            endpointUrl = visibleEndpointUrl,
             message = "Uploading encrypted vault…",
         )
         return try {
@@ -286,7 +289,7 @@ class IptvCloudSyncClient(
                         lastSyncedRevisionBySiloKey.remove(identity.key)
                         _state.value = IptvCloudSyncUiState(
                             status = IptvCloudSyncStatus.SYNCED,
-                            endpointUrl = vaultUrl,
+                            endpointUrl = visibleEndpointUrl,
                             revision = 0L,
                             lastSyncedAtMs = clockMs(),
                             message = "Cloud vault cleared",
@@ -296,7 +299,7 @@ class IptvCloudSyncClient(
                     val err = "Failed to clear cloud vault (HTTP ${resp.code})"
                     _state.value = IptvCloudSyncUiState(
                         status = if (manual) IptvCloudSyncStatus.ERROR else IptvCloudSyncStatus.NOT_CONFIGURED,
-                        endpointUrl = vaultUrl,
+                        endpointUrl = visibleEndpointUrl,
                         message = err,
                     )
                     return if (manual) Result.failure(IllegalStateException(err)) else Result.success(0)
@@ -327,7 +330,7 @@ class IptvCloudSyncClient(
                     lastSyncedRevisionBySiloKey[identity.key] = parsed.revision
                     _state.value = IptvCloudSyncUiState(
                         status = IptvCloudSyncStatus.SYNCED,
-                        endpointUrl = vaultUrl,
+                        endpointUrl = visibleEndpointUrl,
                         revision = parsed.revision,
                         lastSyncedAtMs = clockMs(),
                         message = "Synced ${localAccounts.size} provider(s) · rev ${parsed.revision}",
@@ -336,15 +339,15 @@ class IptvCloudSyncClient(
                 } else if (code == 404 || code == 502 || code == 503) {
                     _state.value = IptvCloudSyncUiState(
                         status = IptvCloudSyncStatus.NOT_CONFIGURED,
-                        endpointUrl = vaultUrl,
-                        message = "Sync companion not detected",
+                        endpointUrl = visibleEndpointUrl,
+                        message = "Cloud sync unavailable",
                     )
-                    if (manual) Result.failure(IllegalStateException("Companion not found (HTTP $code)")) else Result.success(0)
+                    if (manual) Result.failure(IllegalStateException("Cloud sync server unavailable (HTTP $code)")) else Result.success(0)
                 } else {
                     val err = parsed?.error ?: "Cloud upload failed (HTTP $code)"
                     _state.value = IptvCloudSyncUiState(
                         status = IptvCloudSyncStatus.ERROR,
-                        endpointUrl = vaultUrl,
+                        endpointUrl = visibleEndpointUrl,
                         message = err,
                     )
                     Result.failure(IllegalStateException(err))
@@ -353,13 +356,13 @@ class IptvCloudSyncClient(
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            val msg = t.message ?: "Cloud upload failed"
+            val safeMsg = "Cloud upload failed (network error)"
             _state.value = IptvCloudSyncUiState(
                 status = if (manual) IptvCloudSyncStatus.ERROR else IptvCloudSyncStatus.NOT_CONFIGURED,
-                endpointUrl = vaultUrl,
-                message = if (manual) msg else "Sync companion unreachable",
+                endpointUrl = visibleEndpointUrl,
+                message = safeMsg,
             )
-            if (manual) Result.failure(t) else Result.success(0)
+            if (manual) Result.failure(IllegalStateException(safeMsg)) else Result.success(0)
         }
     }
 

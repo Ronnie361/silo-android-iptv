@@ -182,9 +182,9 @@ fun IptvPhoneSettingsScreen(
                 }
 
                 item {
-                    PhoneSectionHeader("CLOUD SYNC (CLOUDFLARE / SELF-HOSTED)")
+                    val hasBaked = viewModel.cloudSyncClient?.hasBakedDefaultUrl == true
+                    PhoneSectionHeader("CLOUD SYNC")
                     PhoneSettingsCard {
-                        val hasBaked = viewModel.cloudSyncClient?.hasBakedDefaultUrl == true
                         PhoneToggleItem(
                             title = "Auto-sync IPTV across devices",
                             checked = state.settings.cloudSyncEnabled,
@@ -201,7 +201,7 @@ fun IptvPhoneSettingsScreen(
                                 IptvCloudSyncStatus.SYNCING -> "Syncing…"
                                 IptvCloudSyncStatus.SYNCED -> cloudState.message ?: "Synced"
                                 IptvCloudSyncStatus.ERROR -> cloudState.message ?: "Error"
-                                IptvCloudSyncStatus.NOT_CONFIGURED -> if (hasBaked) "Server unreachable" else "Not configured"
+                                IptvCloudSyncStatus.NOT_CONFIGURED -> if (hasBaked) "Unavailable" else "Not configured"
                                 IptvCloudSyncStatus.IDLE -> "Ready"
                             },
                             onClick = { viewModel.syncCloudNow() },
@@ -211,13 +211,13 @@ fun IptvPhoneSettingsScreen(
                             value = if (cloudState.status == IptvCloudSyncStatus.SYNCING) "Syncing…" else "Pull / Push",
                             onClick = { viewModel.syncCloudNow() },
                         )
-                        PhoneClickItem(
-                            title = "Sync Server URL",
-                            value = state.settings.cloudSyncCustomUrl.ifBlank {
-                                if (hasBaked) "Built-in (Cloudflare)" else "Auto (/api/iptv-sync)"
-                            },
-                            onClick = { showCloudSyncUrlDialog = true },
-                        )
+                        if (!hasBaked) {
+                            PhoneClickItem(
+                                title = "Sync Server URL",
+                                value = state.settings.cloudSyncCustomUrl.ifBlank { "Auto (/api/iptv-sync)" },
+                                onClick = { showCloudSyncUrlDialog = true },
+                            )
+                        }
                     }
                 }
 

@@ -335,11 +335,11 @@ fun IptvTvSettingsScreen(
 
                         item {
                             val hasBaked = viewModel.cloudSyncClient?.hasBakedDefaultUrl == true
-                            SettingsGroupCaption("CLOUD SYNC (CLOUDFLARE / SELF-HOSTED)")
+                            SettingsGroupCaption("CLOUD SYNC")
                             SettingsCard {
                                 SettingsToggleRow(
                                     title = "Auto-sync IPTV across devices",
-                                    subtitle = "Encrypts & syncs providers via your Cloudflare Worker or self-hosted companion using your Silo login",
+                                    subtitle = "Encrypts & syncs your IPTV providers and favorites across devices using your Silo login",
                                     checked = state.settings.cloudSyncEnabled,
                                     onToggle = { enabled ->
                                         scope.launch {
@@ -354,24 +354,20 @@ fun IptvTvSettingsScreen(
                                         IptvCloudSyncStatus.SYNCING -> "Syncing encrypted vault…"
                                         IptvCloudSyncStatus.SYNCED -> cloudState.message ?: "Synced"
                                         IptvCloudSyncStatus.ERROR -> cloudState.message ?: "Sync failed"
-                                        IptvCloudSyncStatus.NOT_CONFIGURED -> if (hasBaked) "Cloud sync unreachable" else "Not configured yet"
+                                        IptvCloudSyncStatus.NOT_CONFIGURED -> if (hasBaked) "Cloud sync unavailable" else "Not configured yet"
                                         IptvCloudSyncStatus.IDLE -> "Ready"
                                     },
                                     value = if (cloudState.status == IptvCloudSyncStatus.SYNCING) "Syncing…" else "Sync",
                                     onClick = { viewModel.syncCloudNow() },
                                 )
-                                SettingsValueRow(
-                                    title = "Sync Server URL",
-                                    subtitle = if (hasBaked) {
-                                        "Blank = built-in Cloudflare Worker URL"
-                                    } else {
-                                        "Enter your Cloudflare Worker URL or leave blank for <Silo Server>/api/iptv-sync"
-                                    },
-                                    value = state.settings.cloudSyncCustomUrl.ifBlank {
-                                        if (hasBaked) "Built-in" else "Auto"
-                                    },
-                                    onClick = { showCloudSyncUrlEditor = true },
-                                )
+                                if (!hasBaked) {
+                                    SettingsValueRow(
+                                        title = "Sync Server URL",
+                                        subtitle = "Enter your sync server URL or leave blank for <Silo Server>/api/iptv-sync",
+                                        value = state.settings.cloudSyncCustomUrl.ifBlank { "Auto" },
+                                        onClick = { showCloudSyncUrlEditor = true },
+                                    )
+                                }
                             }
                         }
 
