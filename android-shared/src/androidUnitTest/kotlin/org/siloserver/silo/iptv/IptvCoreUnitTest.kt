@@ -375,11 +375,18 @@ class IptvCoreUnitTest {
     fun selfHostedCloudSyncEncryptsPushesAndRestoresOnSecondDevice() = runTest {
         val storedVault = java.util.concurrent.atomic.AtomicReference<String?>(null)
         val storedRev = AtomicInteger(0)
+        val seenAppKey = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        val seenSiloServer = java.util.concurrent.atomic.AtomicReference<String?>(null)
 
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val path = request.path.orEmpty()
-                if (path == "/api/iptv-sync/vault") {
+                if (path == "/worker/vault") {
+                    seenAppKey.set(request.getHeader("X-App-Key"))
+                    seenSiloServer.set(request.getHeader("X-Silo-Server"))
+                    if (request.getHeader("X-App-Key") != "secret-app-key") {
+                        return MockResponse().setResponseCode(403).setBody("""{"ok":false,"error":"invalid_app_key"}""")
+                    }
                     if (request.getHeader("Authorization") != "Bearer silo-jwt-abc") {
                         return MockResponse().setResponseCode(401).setBody("""{"ok":false,"error":"invalid_silo_token"}""")
                     }
@@ -422,6 +429,7 @@ class IptvCoreUnitTest {
         }
 
         val baseUrl = server.url("/").toString().trimEnd('/')
+        val workerBaseUrl = "$baseUrl/worker"
         val identity = SiloAccountIdentity(
             key = "silo:srv-uuid-42|user:user-99",
             displayLabel = "Ronnie @ Home Silo",
@@ -432,7 +440,21 @@ class IptvCoreUnitTest {
         settingsStore.setCloudSyncEnabled(true)
         settingsStore.setCloudSyncCustomUrl("")
 
-        // Device A adds an IPTV provider and pushes to self-hosted companion
+        // Verify URL resolution priority: custom > baked-in Cloudflare Worker > silo server auto
+        assertEquals(
+            "https://custom.workers.dev/vault",
+            IptvCloudSyncClient.resolveVaultUrl("https://silo.example", "https://baked.workers.dev", "https://custom.workers.dev"),
+        )
+        assertEquals(
+            "https://baked.workers.dev/vault",
+            IptvCloudSyncClient.resolveVaultUrl("https://silo.example", "https://baked.workers.dev", ""),
+        )
+        assertEquals(
+            "https://silo.example/api/iptv-sync/vault",
+            IptvCloudSyncClient.resolveVaultUrl("https://silo.example", "", ""),
+        )
+
+        // Device A adds an IPTV provider and pushes to baked-in Cloudflare Worker URL
         val credsA = InMemoryIptvCredentialStore()
         val repoA = IptvRepository(
             context = context,
@@ -446,11 +468,16 @@ class IptvCoreUnitTest {
             repository = repoA,
             accountScopeProvider = scopeProvider,
             accessTokenProvider = { "silo-jwt-abc" },
+            bakedDefaultUrl = workerBaseUrl,
+            appKey = "secret-app-key",
             kdfIterations = 15_000,
         )
+        assertTrue(cloudA.hasBakedDefaultUrl)
         assertTrue(cloudA.pushLocalChangesIfEnabled(manual = true).isSuccess)
         assertEquals(IptvCloudSyncStatus.SYNCED, cloudA.state.value.status)
         assertEquals(1L, cloudA.state.value.revision)
+        assertEquals("secret-app-key", seenAppKey.get())
+        assertEquals(baseUrl, seenSiloServer.get())
 
         // Device B (fresh empty Room DB + empty CredentialStore) signs into the SAME Silo account
         val dbB = IptvDatabase.createInMemory(context)
@@ -467,6 +494,8 @@ class IptvCoreUnitTest {
                 repository = repoB,
                 accountScopeProvider = scopeProvider,
                 accessTokenProvider = { "silo-jwt-abc" },
+                bakedDefaultUrl = workerBaseUrl,
+                appKey = "secret-app-key",
                 kdfIterations = 15_000,
             )
             val pulled = cloudB.syncOnSignInOrLaunch(manual = false)

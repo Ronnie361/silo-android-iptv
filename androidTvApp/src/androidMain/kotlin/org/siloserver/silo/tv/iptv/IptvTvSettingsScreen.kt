@@ -334,11 +334,12 @@ fun IptvTvSettingsScreen(
                         }
 
                         item {
-                            SettingsGroupCaption("CLOUD SYNC (SELF-HOSTED)")
+                            val hasBaked = viewModel.cloudSyncClient?.hasBakedDefaultUrl == true
+                            SettingsGroupCaption("CLOUD SYNC (CLOUDFLARE / SELF-HOSTED)")
                             SettingsCard {
                                 SettingsToggleRow(
                                     title = "Auto-sync IPTV across devices",
-                                    subtitle = "Encrypts & syncs providers via your self-hosted Silo companion using your Silo login",
+                                    subtitle = "Encrypts & syncs providers via your Cloudflare Worker or self-hosted companion using your Silo login",
                                     checked = state.settings.cloudSyncEnabled,
                                     onToggle = { enabled ->
                                         scope.launch {
@@ -353,16 +354,22 @@ fun IptvTvSettingsScreen(
                                         IptvCloudSyncStatus.SYNCING -> "Syncing encrypted vault…"
                                         IptvCloudSyncStatus.SYNCED -> cloudState.message ?: "Synced"
                                         IptvCloudSyncStatus.ERROR -> cloudState.message ?: "Sync failed"
-                                        IptvCloudSyncStatus.NOT_CONFIGURED -> "Companion not detected on server"
+                                        IptvCloudSyncStatus.NOT_CONFIGURED -> if (hasBaked) "Cloud sync unreachable" else "Not configured yet"
                                         IptvCloudSyncStatus.IDLE -> "Ready"
                                     },
                                     value = if (cloudState.status == IptvCloudSyncStatus.SYNCING) "Syncing…" else "Sync",
                                     onClick = { viewModel.syncCloudNow() },
                                 )
                                 SettingsValueRow(
-                                    title = "Companion Server URL",
-                                    subtitle = "Blank = auto-discover <Your Silo Server>/api/iptv-sync",
-                                    value = state.settings.cloudSyncCustomUrl.ifBlank { "Auto" },
+                                    title = "Sync Server URL",
+                                    subtitle = if (hasBaked) {
+                                        "Blank = built-in Cloudflare Worker URL"
+                                    } else {
+                                        "Enter your Cloudflare Worker URL or leave blank for <Silo Server>/api/iptv-sync"
+                                    },
+                                    value = state.settings.cloudSyncCustomUrl.ifBlank {
+                                        if (hasBaked) "Built-in" else "Auto"
+                                    },
                                     onClick = { showCloudSyncUrlEditor = true },
                                 )
                             }
@@ -655,16 +662,16 @@ private fun TvCloudSyncUrlEditorCard(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text("Self-Hosted Sync Companion URL", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+        Text("Cloud Sync Server URL", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
         Text(
-            "Leave blank to automatically use <Your Silo Server>/api/iptv-sync, or enter a custom URL (e.g. https://iptv-sync.yourdomain.com).",
+            "Leave blank to use the built-in Cloudflare Worker URL (if baked into this build) or enter your Worker URL (e.g. https://silo-iptv-sync.yourname.workers.dev).",
             color = IptvDesignTokens.TextSecondary,
             fontSize = 11.sp,
         )
         TvInputField(
-            label = "Companion URL (optional)",
+            label = "Cloud Sync URL (optional)",
             value = draft,
-            placeholder = "https://iptv-sync.yourdomain.com",
+            placeholder = "https://silo-iptv-sync.yourname.workers.dev",
             onValueChange = { draft = it },
         )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

@@ -123,6 +123,8 @@ jobs:
       - name: Assemble minified Phone release APKs
         env:
           SILO_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.SILO_RELEASE_KEYSTORE_PASSWORD }}
+          IPTV_CLOUD_SYNC_URL: ${{ secrets.IPTV_CLOUD_SYNC_URL }}
+          IPTV_CLOUD_SYNC_APP_KEY: ${{ secrets.IPTV_CLOUD_SYNC_APP_KEY }}
         run: |
           ./gradlew \
             -Dorg.gradle.jvmargs="-Xmx6g -Dfile.encoding=UTF-8" \
@@ -186,6 +188,8 @@ jobs:
       - name: Assemble minified Android TV release APKs
         env:
           SILO_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.SILO_RELEASE_KEYSTORE_PASSWORD }}
+          IPTV_CLOUD_SYNC_URL: ${{ secrets.IPTV_CLOUD_SYNC_URL }}
+          IPTV_CLOUD_SYNC_APP_KEY: ${{ secrets.IPTV_CLOUD_SYNC_APP_KEY }}
         run: |
           ./gradlew \
             -Dorg.gradle.jvmargs="-Xmx6g -Dfile.encoding=UTF-8" \

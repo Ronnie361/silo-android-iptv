@@ -16,6 +16,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.siloserver.silo.common.BuildConfig
 import org.siloserver.silo.iptv.IptvBackupCrypto
 import org.siloserver.silo.iptv.IptvEncryptedBackupEnvelope
 import org.siloserver.silo.iptv.SiloAccountIdentity
@@ -81,9 +82,13 @@ class IptvCloudSyncClient(
     private val accountScopeProvider: SiloIptvAccountScopeProvider,
     private val accessTokenProvider: suspend () -> String?,
     private val okHttpClient: OkHttpClient = defaultCloudSyncHttpClient(),
+    private val bakedDefaultUrl: String = BuildConfig.IPTV_CLOUD_SYNC_DEFAULT_URL,
+    private val appKey: String = BuildConfig.IPTV_CLOUD_SYNC_APP_KEY,
     private val kdfIterations: Int = IptvEncryptedBackupEnvelope.DEFAULT_ITERATIONS,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) {
+    val hasBakedDefaultUrl: Boolean
+        get() = bakedDefaultUrl.isNotBlank()
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
@@ -111,11 +116,11 @@ class IptvCloudSyncClient(
             if (!identity.isSignedIn) {
                 return@withLock Result.success(0)
             }
-            val vaultUrl = resolveVaultUrl(identity.serverUrl, settings.cloudSyncCustomUrl)
+            val vaultUrl = resolveVaultUrl(identity.serverUrl, bakedDefaultUrl, settings.cloudSyncCustomUrl)
             if (vaultUrl == null) {
                 _state.value = IptvCloudSyncUiState(
                     status = IptvCloudSyncStatus.NOT_CONFIGURED,
-                    message = "Sign in to a Silo server or set a Companion URL",
+                    message = "Sign in to a Silo server or set a Cloud Sync URL",
                 )
                 return@withLock Result.success(0)
             }
@@ -127,13 +132,11 @@ class IptvCloudSyncClient(
             _state.value = _state.value.copy(
                 status = IptvCloudSyncStatus.SYNCING,
                 endpointUrl = vaultUrl,
-                message = "Syncing with server…",
+                message = "Syncing with cloud…",
             )
 
             try {
-                val request = Request.Builder()
-                    .url(vaultUrl)
-                    .header("Authorization", "Bearer $token")
+                val request = buildAuthorizedRequest(vaultUrl, token, identity.serverUrl)
                     .header("Accept", "application/json")
                     .get()
                     .build()
@@ -253,7 +256,7 @@ class IptvCloudSyncClient(
             if (!settings.cloudSyncEnabled && !manual) return@withLock Result.success(0)
             val identity = accountScopeProvider.currentIdentity()
             if (!identity.isSignedIn) return@withLock Result.success(0)
-            val vaultUrl = resolveVaultUrl(identity.serverUrl, settings.cloudSyncCustomUrl)
+            val vaultUrl = resolveVaultUrl(identity.serverUrl, bakedDefaultUrl, settings.cloudSyncCustomUrl)
                 ?: return@withLock Result.success(0)
             val token = accessTokenProvider()?.trim()?.takeIf { it.isNotEmpty() }
                 ?: return@withLock Result.success(0)
@@ -275,9 +278,7 @@ class IptvCloudSyncClient(
         )
         return try {
             if (localAccounts.isEmpty()) {
-                val delReq = Request.Builder()
-                    .url(vaultUrl)
-                    .header("Authorization", "Bearer $token")
+                val delReq = buildAuthorizedRequest(vaultUrl, token, identity.serverUrl)
                     .delete()
                     .build()
                 okHttpClient.newCall(delReq).execute().use { resp ->
@@ -314,9 +315,7 @@ class IptvCloudSyncClient(
                     envelope = envelope,
                 ),
             )
-            val putReq = Request.Builder()
-                .url(vaultUrl)
-                .header("Authorization", "Bearer $token")
+            val putReq = buildAuthorizedRequest(vaultUrl, token, identity.serverUrl)
                 .put(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .build()
 
@@ -364,14 +363,37 @@ class IptvCloudSyncClient(
         }
     }
 
+    private fun buildAuthorizedRequest(
+        vaultUrl: String,
+        token: String,
+        siloServerUrl: String,
+    ): Request.Builder {
+        val builder = Request.Builder()
+            .url(vaultUrl)
+            .header("Authorization", "Bearer $token")
+        if (siloServerUrl.isNotBlank()) {
+            builder.header("X-Silo-Server", siloServerUrl)
+        }
+        if (appKey.isNotBlank()) {
+            builder.header("X-App-Key", appKey.trim())
+        }
+        return builder
+    }
+
     companion object {
         internal fun deriveVaultPassphrase(identity: SiloAccountIdentity): String =
             "silo-iptv-cloud-v1|${identity.key}"
 
-        internal fun resolveVaultUrl(siloServerUrl: String, customUrl: String): String? {
+        internal fun resolveVaultUrl(
+            siloServerUrl: String,
+            bakedDefaultUrl: String = "",
+            customUrl: String = "",
+        ): String? {
             val raw = customUrl.trim().ifEmpty {
-                val base = siloServerUrl.trim().trimEnd('/')
-                if (base.isEmpty()) "" else "$base/api/iptv-sync"
+                bakedDefaultUrl.trim().ifEmpty {
+                    val base = siloServerUrl.trim().trimEnd('/')
+                    if (base.isEmpty()) "" else "$base/api/iptv-sync"
+                }
             }.trimEnd('/')
             if (raw.isEmpty()) return null
             val withScheme = if (raw.startsWith("http://", true) || raw.startsWith("https://", true)) {

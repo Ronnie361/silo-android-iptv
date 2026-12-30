@@ -1,0 +1,15 @@
+name = "silo-iptv-sync"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+# Create the KV namespace once with:
+#   npx wrangler kv namespace create IPTV_VAULTS
+# Then paste the returned `id` below before running `npx wrangler deploy`.
+[[kv_namespaces]]
+binding = "IPTV_VAULTS"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+
+# Optional: pin to one Silo server (or leave unset to accept any HTTPS Silo server via X-Silo-Server)
+# [vars]
+# SILO_SERVER_URL = "https://silo.example.com"
+# ALLOWED_SILO_HOSTS = "silo.example.com"

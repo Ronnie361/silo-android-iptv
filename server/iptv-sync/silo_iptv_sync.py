@@ -39,6 +39,7 @@ DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 VAULTS_DIR = DATA_DIR / "vaults"
 TOKEN_CACHE_TTL = int(os.environ.get("TOKEN_CACHE_TTL", "60"))
 MAX_VAULT_BYTES = int(os.environ.get("MAX_VAULT_BYTES", str(4 * 1024 * 1024)))
+APP_KEY = os.environ.get("APP_KEY", "").strip()
 INSECURE_SKIP_TLS = os.environ.get("SILO_INSECURE_TLS", "false").lower() in ("1", "true", "yes")
 
 _token_cache_lock = threading.Lock()
@@ -139,6 +140,11 @@ class SiloIptvSyncHandler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def _authenticate(self) -> tuple[str, str] | None:
+        if APP_KEY:
+            provided = self.headers.get("X-App-Key", "").strip()
+            if provided != APP_KEY:
+                self._send_json(403, {"ok": False, "error": "invalid_app_key"})
+                return None
         auth = self.headers.get("Authorization", "")
         if not auth.lower().startswith("bearer "):
             self._send_json(401, {"ok": False, "error": "missing_bearer_token"})

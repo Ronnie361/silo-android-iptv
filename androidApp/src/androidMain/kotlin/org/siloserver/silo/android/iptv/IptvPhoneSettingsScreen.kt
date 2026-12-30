@@ -182,8 +182,9 @@ fun IptvPhoneSettingsScreen(
                 }
 
                 item {
-                    PhoneSectionHeader("CLOUD SYNC (SELF-HOSTED)")
+                    PhoneSectionHeader("CLOUD SYNC (CLOUDFLARE / SELF-HOSTED)")
                     PhoneSettingsCard {
+                        val hasBaked = viewModel.cloudSyncClient?.hasBakedDefaultUrl == true
                         PhoneToggleItem(
                             title = "Auto-sync IPTV across devices",
                             checked = state.settings.cloudSyncEnabled,
@@ -200,7 +201,7 @@ fun IptvPhoneSettingsScreen(
                                 IptvCloudSyncStatus.SYNCING -> "Syncing…"
                                 IptvCloudSyncStatus.SYNCED -> cloudState.message ?: "Synced"
                                 IptvCloudSyncStatus.ERROR -> cloudState.message ?: "Error"
-                                IptvCloudSyncStatus.NOT_CONFIGURED -> "Companion not detected"
+                                IptvCloudSyncStatus.NOT_CONFIGURED -> if (hasBaked) "Server unreachable" else "Not configured"
                                 IptvCloudSyncStatus.IDLE -> "Ready"
                             },
                             onClick = { viewModel.syncCloudNow() },
@@ -211,8 +212,10 @@ fun IptvPhoneSettingsScreen(
                             onClick = { viewModel.syncCloudNow() },
                         )
                         PhoneClickItem(
-                            title = "Companion Server URL",
-                            value = state.settings.cloudSyncCustomUrl.ifBlank { "Auto (/api/iptv-sync)" },
+                            title = "Sync Server URL",
+                            value = state.settings.cloudSyncCustomUrl.ifBlank {
+                                if (hasBaked) "Built-in (Cloudflare)" else "Auto (/api/iptv-sync)"
+                            },
                             onClick = { showCloudSyncUrlDialog = true },
                         )
                     }
@@ -377,19 +380,19 @@ fun IptvPhoneSettingsScreen(
         AlertDialog(
             onDismissRequest = { showCloudSyncUrlDialog = false },
             containerColor = IptvDesignTokens.BgBottom,
-            title = { Text("Self-Hosted Sync URL", color = Color.White, fontWeight = FontWeight.Bold) },
+            title = { Text("Cloud Sync Server URL", color = Color.White, fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "Leave blank to automatically use <Your Silo Server>/api/iptv-sync, or enter a custom companion URL (e.g. https://iptv-sync.yourdomain.com).",
+                        "Leave blank to use the built-in Cloudflare Worker URL (if baked into this build) or <Your Silo Server>/api/iptv-sync, or enter your Worker URL (e.g. https://silo-iptv-sync.yourname.workers.dev).",
                         color = IptvDesignTokens.TextSecondary,
                         fontSize = 12.sp,
                     )
                     OutlinedTextField(
                         value = urlDraft,
                         onValueChange = { urlDraft = it },
-                        label = { Text("Companion URL (optional)") },
-                        placeholder = { Text("https://iptv-sync.yourdomain.com") },
+                        label = { Text("Cloud Sync URL (optional)") },
+                        placeholder = { Text("https://silo-iptv-sync.yourname.workers.dev") },
                         singleLine = true,
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedTextColor = Color.White,
