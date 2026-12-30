@@ -35,6 +35,14 @@ import org.siloserver.silo.iptv.IptvProgram
 import org.siloserver.silo.iptv.IptvReminder
 import org.siloserver.silo.iptv.IptvRequestMetric
 import org.siloserver.silo.iptv.IptvStreamFormat
+import org.siloserver.silo.iptv.IptvVodCategory
+import org.siloserver.silo.iptv.IptvVodEpisode
+import org.siloserver.silo.iptv.IptvVodKind
+import org.siloserver.silo.iptv.IptvVodMovie
+import org.siloserver.silo.iptv.IptvVodMovieDetails
+import org.siloserver.silo.iptv.IptvVodResumeProgress
+import org.siloserver.silo.iptv.IptvVodSeries
+import org.siloserver.silo.iptv.IptvVodSeriesDetails
 import org.siloserver.silo.iptv.M3uParser
 import org.siloserver.silo.iptv.SiloAccountIdentity
 import org.siloserver.silo.iptv.SiloIptvAccountScopeProvider
@@ -51,6 +59,10 @@ import org.siloserver.silo.iptv.db.IptvDatabase
 import org.siloserver.silo.iptv.db.IptvProgramEntity
 import org.siloserver.silo.iptv.db.IptvReminderEntity
 import org.siloserver.silo.iptv.db.IptvRequestLogEntity
+import org.siloserver.silo.iptv.db.IptvVodCategoryEntity
+import org.siloserver.silo.iptv.db.IptvVodMovieEntity
+import org.siloserver.silo.iptv.db.IptvVodProgressEntity
+import org.siloserver.silo.iptv.db.IptvVodSeriesEntity
 import org.siloserver.silo.iptv.epg.XmltvStreamParser
 import org.siloserver.silo.iptv.store.IptvSettings
 import org.siloserver.silo.iptv.store.IptvSettingsStore
@@ -125,11 +137,20 @@ class IptvRepository(
     }
 
     private val accountSyncLocks = ConcurrentHashMap<String, Mutex>()
+    private val vodSyncLocks = ConcurrentHashMap<String, Mutex>()
     private val lastManualRefreshMs = ConcurrentHashMap<String, Long>()
     private val shortEpgFetchedAtMs = ConcurrentHashMap<String, Long>()
+    private val movieDetailCache = ConcurrentHashMap<String, IptvVodMovieDetails>()
+    private val seriesDetailCache = ConcurrentHashMap<String, IptvVodSeriesDetails>()
 
     private val _syncStatus = MutableStateFlow(IptvSyncStatus())
     val syncStatus: StateFlow<IptvSyncStatus> = _syncStatus.asStateFlow()
+
+    private val _vodSyncing = MutableStateFlow(false)
+    val vodSyncing: StateFlow<Boolean> = _vodSyncing.asStateFlow()
+
+    private val _vodSyncMessage = MutableStateFlow<String?>(null)
+    val vodSyncMessage: StateFlow<String?> = _vodSyncMessage.asStateFlow()
 
     val activeSiloAccount: Flow<SiloAccountIdentity> = accountScopeProvider.activeIdentity
         .onEach { identity ->
@@ -169,6 +190,14 @@ class IptvRepository(
 
     val reminders: Flow<List<IptvReminder>> = db.reminderDao().observeAll().map { list ->
         list.map { it.toDomain() }
+    }
+
+    val vodCategories: Flow<List<IptvVodCategory>> = db.vodCategoryDao().observeAll().map { list ->
+        list.map { it.toDomain() }
+    }
+
+    val vodProgress: Flow<Map<String, IptvVodResumeProgress>> = db.vodProgressDao().observeAll().map { list ->
+        list.associate { "${it.accountId}|${it.contentKey}" to it.toDomain() }
     }
 
     fun observeRequestsLast24h(): Flow<Int> =
@@ -293,8 +322,14 @@ class IptvRepository(
         db.categoryDao().deleteByAccount(accountId)
         db.channelPrefsDao().deleteByAccount(accountId)
         db.requestLogDao().deleteByAccount(accountId)
+        db.vodCategoryDao().deleteByAccount(accountId)
+        db.vodMovieDao().deleteByAccount(accountId)
+        db.vodSeriesDao().deleteByAccount(accountId)
+        db.vodProgressDao().deleteByAccount(accountId)
         db.accountDao().deleteById(accountId)
         lastManualRefreshMs.remove(accountId)
+        movieDetailCache.keys.removeIf { it.startsWith("$accountId|") }
+        seriesDetailCache.keys.removeIf { it.startsWith("$accountId|") }
     }
 
     // --- Polite Sync Engine ---
@@ -523,7 +558,7 @@ class IptvRepository(
                 val isGzip = read == 2 && magic[0] == 0x1F.toByte() && magic[1] == 0x8B.toByte()
                 val stream = if (isGzip) GZIPInputStream(pb, 32 * 1024) else pb
                 stream.bufferedReader(Charsets.UTF_8).use { reader ->
-                    M3uParser.parse(reader)
+                    M3uParser.parse(reader, includeVod = settingsStore.current().vodEnabled)
                 }
             }
 
@@ -569,9 +604,16 @@ class IptvRepository(
             db.channelDao().replaceForAccount(account.id, channelEntities)
 
             val now = clockMs()
+            var vodSyncStamp = account.lastVodSyncMs
+            if (settingsStore.current().vodEnabled && parsed.vodItems.isNotEmpty()) {
+                storeM3uVodItems(account.id, parsed.vodItems)
+                vodSyncStamp = now
+            }
+
             val updated = account.copy(
                 epgUrl = account.epgUrl ?: parsed.epgUrl,
                 lastChannelSyncMs = now,
+                lastVodSyncMs = vodSyncStamp,
                 lastError = null,
             )
             db.accountDao().upsert(updated)
@@ -828,6 +870,439 @@ class IptvRepository(
             containerLabel = if (settings.streamFormat == IptvStreamFormat.HLS) "HLS" else "MPEG-TS",
             providerLabel = "Xtream Codes",
         )
+    }
+
+    // --- Opt-in IPTV VOD (Movies & Series) ---
+
+    suspend fun syncVodIfDue(force: Boolean = false): Result<Unit> = withContext(Dispatchers.IO) {
+        val settings = settingsStore.current()
+        if (!settings.vodEnabled) return@withContext Result.success(Unit)
+        val scopedAccounts = currentScopedAccountEntities().filter { it.enabled }
+        if (scopedAccounts.isEmpty()) return@withContext Result.success(Unit)
+
+        var firstError: Throwable? = null
+        _vodSyncing.value = true
+        try {
+            for (acc in scopedAccounts) {
+                val res = syncVodForAccount(acc.id, force = force)
+                if (res.isFailure && firstError == null) {
+                    firstError = res.exceptionOrNull()
+                }
+            }
+            if (firstError != null) Result.failure(firstError) else Result.success(Unit)
+        } finally {
+            _vodSyncing.value = false
+            _vodSyncMessage.value = null
+        }
+    }
+
+    private suspend fun syncVodForAccount(accountId: String, force: Boolean): Result<Unit> {
+        val lock = vodSyncLocks.computeIfAbsent(accountId) { Mutex() }
+        return lock.withLock {
+            val acc = db.accountDao().getById(accountId)
+                ?: return@withLock Result.failure(IllegalArgumentException("Account not found"))
+            val settings = settingsStore.current()
+            if (!settings.vodEnabled) return@withLock Result.success(Unit)
+            cachedUserAgent = settings.userAgent
+
+            val now = clockMs()
+            val vodDue = force || acc.lastVodSyncMs == null || (now - acc.lastVodSyncMs) >= VOD_REFRESH_INTERVAL_MS
+            if (!vodDue) return@withLock Result.success(Unit)
+
+            _vodSyncMessage.value = "Loading Movies & Series for ${acc.name}…"
+            try {
+                when (IptvAccountType.valueOf(acc.type)) {
+                    IptvAccountType.XTREAM -> syncXtreamVod(acc)
+                    IptvAccountType.M3U -> syncM3uVodOnly(acc)
+                }
+                val latest = db.accountDao().getById(accountId) ?: acc
+                db.accountDao().upsert(latest.copy(lastVodSyncMs = clockMs()))
+                Result.success(Unit)
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+    }
+
+    private suspend fun syncXtreamVod(account: IptvAccountEntity) {
+        val creds = credentialsFor(account)
+            ?: throw IllegalStateException("Missing credentials for ${account.name}")
+
+        val allCategories = mutableListOf<IptvVodCategoryEntity>()
+
+        // 1. Movies
+        val vodCatRes = xtreamClient.getVodCategories(account.id, creds)
+        val rawVodCats = (vodCatRes as? XtreamResult.Success)?.data.orEmpty()
+        val movieCatEntities = rawVodCats.mapIndexed { idx, cat ->
+            IptvVodCategoryEntity(
+                accountId = account.id,
+                kind = IptvVodKind.MOVIE.name,
+                categoryId = cat.id,
+                name = cat.name,
+                sortOrder = idx,
+                isAdult = IptvAdultDetector.isLikelyAdult(cat.name),
+            )
+        }
+        allCategories.addAll(movieCatEntities)
+        val adultMovieCatIds = movieCatEntities.filter { it.isAdult }.mapTo(HashSet()) { it.categoryId }
+
+        val vodStreamsRes = xtreamClient.getVodStreams(account.id, creds, categoryId = null)
+        if (vodStreamsRes is XtreamResult.Success) {
+            val movieEntities = vodStreamsRes.data.mapIndexed { idx, m ->
+                val catId = m.categoryId ?: "uncategorized"
+                IptvVodMovieEntity(
+                    accountId = account.id,
+                    itemKey = "xt_vod:${m.streamId}",
+                    streamId = m.streamId,
+                    name = m.name,
+                    categoryId = catId,
+                    containerExtension = m.containerExtension,
+                    streamUrl = null,
+                    posterUrl = m.iconUrl,
+                    rating = m.rating,
+                    addedEpochMs = m.addedEpochMs,
+                    isAdult = m.isAdult || catId in adultMovieCatIds || IptvAdultDetector.isLikelyAdult(m.name),
+                    sortOrder = idx,
+                )
+            }
+            db.vodMovieDao().replaceForAccount(account.id, movieEntities)
+        }
+
+        // 2. Series
+        val seriesCatRes = xtreamClient.getSeriesCategories(account.id, creds)
+        val rawSeriesCats = (seriesCatRes as? XtreamResult.Success)?.data.orEmpty()
+        val seriesCatEntities = rawSeriesCats.mapIndexed { idx, cat ->
+            IptvVodCategoryEntity(
+                accountId = account.id,
+                kind = IptvVodKind.SERIES.name,
+                categoryId = cat.id,
+                name = cat.name,
+                sortOrder = idx,
+                isAdult = IptvAdultDetector.isLikelyAdult(cat.name),
+            )
+        }
+        allCategories.addAll(seriesCatEntities)
+        val adultSeriesCatIds = seriesCatEntities.filter { it.isAdult }.mapTo(HashSet()) { it.categoryId }
+
+        val seriesListRes = xtreamClient.getSeriesList(account.id, creds, categoryId = null)
+        if (seriesListRes is XtreamResult.Success) {
+            val seriesEntities = seriesListRes.data.mapIndexed { idx, s ->
+                val catId = s.categoryId ?: "uncategorized"
+                IptvVodSeriesEntity(
+                    accountId = account.id,
+                    itemKey = "xt_ser:${s.seriesId}",
+                    seriesId = s.seriesId,
+                    name = s.name,
+                    categoryId = catId,
+                    posterUrl = s.coverUrl,
+                    backdropUrl = s.backdropUrl,
+                    plot = s.plot,
+                    genre = s.genre,
+                    releaseDate = s.releaseDate,
+                    rating = s.rating,
+                    lastModifiedMs = s.lastModifiedMs,
+                    isAdult = s.isAdult || catId in adultSeriesCatIds || IptvAdultDetector.isLikelyAdult(s.name),
+                    sortOrder = idx,
+                )
+            }
+            db.vodSeriesDao().replaceForAccount(account.id, seriesEntities)
+        }
+
+        db.vodCategoryDao().replaceForAccount(account.id, allCategories)
+    }
+
+    private suspend fun syncM3uVodOnly(account: IptvAccountEntity) {
+        val started = clockMs()
+        val request = Request.Builder()
+            .url(account.serverUrl)
+            .header("User-Agent", cachedUserAgent)
+            .build()
+        val tempFile = File.createTempFile("iptv_m3u_vod_", ".m3u", context.cacheDir)
+        try {
+            okHttpClient.newCall(request).execute().use { response ->
+                val code = response.code
+                val body = response.body
+                if (code !in 200..299 || body == null) {
+                    logRequest(IptvRequestMetric(account.id, "m3u_vod", code, 0L, clockMs() - started, "HTTP $code"))
+                    throw IllegalStateException("M3U playlist returned HTTP $code")
+                }
+                var bytes = 0L
+                body.byteStream().use { input ->
+                    FileOutputStream(tempFile).use { output ->
+                        bytes = input.copyTo(output, bufferSize = 32 * 1024)
+                    }
+                }
+                logRequest(IptvRequestMetric(account.id, "m3u_vod", code, bytes, clockMs() - started))
+            }
+            val parsed = FileInputStream(tempFile).use { fis ->
+                val pb = PushbackInputStream(BufferedInputStream(fis, 32 * 1024), 2)
+                val magic = ByteArray(2)
+                val read = pb.read(magic)
+                if (read > 0) pb.unread(magic, 0, read)
+                val isGzip = read == 2 && magic[0] == 0x1F.toByte() && magic[1] == 0x8B.toByte()
+                val stream = if (isGzip) GZIPInputStream(pb, 32 * 1024) else pb
+                stream.bufferedReader(Charsets.UTF_8).use { reader ->
+                    M3uParser.parse(reader, includeVod = true)
+                }
+            }
+            storeM3uVodItems(account.id, parsed.vodItems)
+        } finally {
+            tempFile.delete()
+        }
+    }
+
+    private suspend fun storeM3uVodItems(accountId: String, items: List<M3uParser.ParsedVodItem>) {
+        val groupMap = LinkedHashMap<String, String>()
+        val categories = mutableListOf<IptvVodCategoryEntity>()
+        val movies = items.mapIndexed { idx, item ->
+            val catId = groupMap.getOrPut(item.groupName) {
+                val id = "m3u_vod_${stableHash(item.groupName)}"
+                categories.add(
+                    IptvVodCategoryEntity(
+                        accountId = accountId,
+                        kind = IptvVodKind.MOVIE.name,
+                        categoryId = id,
+                        name = item.groupName,
+                        sortOrder = categories.size,
+                        isAdult = IptvAdultDetector.isLikelyAdult(item.groupName),
+                    ),
+                )
+                id
+            }
+            val ext = item.streamUrl.substringBefore('?').substringAfterLast('.', "mp4")
+                .lowercase().takeIf { it.length in 2..5 } ?: "mp4"
+            IptvVodMovieEntity(
+                accountId = accountId,
+                itemKey = "m3u_vod:${stableHash(item.streamUrl)}",
+                streamId = idx + 1,
+                name = item.name,
+                categoryId = catId,
+                containerExtension = ext,
+                streamUrl = item.streamUrl,
+                posterUrl = item.posterUrl,
+                isAdult = IptvAdultDetector.isLikelyAdult(item.groupName) || IptvAdultDetector.isLikelyAdult(item.name),
+                userAgent = item.userAgent,
+                referrer = item.referrer,
+                sortOrder = idx,
+            )
+        }
+        db.vodCategoryDao().replaceForAccount(accountId, categories)
+        db.vodMovieDao().replaceForAccount(accountId, movies)
+        db.vodSeriesDao().deleteByAccount(accountId)
+    }
+
+    suspend fun queryVodMovies(
+        accountIds: List<String>,
+        categoryId: String?,
+        query: String,
+        includeAdult: Boolean,
+        limit: Int = 400,
+    ): List<IptvVodMovie> = withContext(Dispatchers.IO) {
+        if (accountIds.isEmpty()) return@withContext emptyList()
+        val adultFlag = if (includeAdult) 1 else 0
+        val q = query.trim()
+        val rows = if (q.isEmpty()) {
+            db.vodMovieDao().queryMovies(accountIds, categoryId, adultFlag, limit)
+        } else {
+            db.vodMovieDao().searchMovies(accountIds, categoryId, adultFlag, q, limit)
+        }
+        rows.map { it.toDomain() }
+    }
+
+    suspend fun queryVodSeries(
+        accountIds: List<String>,
+        categoryId: String?,
+        query: String,
+        includeAdult: Boolean,
+        limit: Int = 400,
+    ): List<IptvVodSeries> = withContext(Dispatchers.IO) {
+        if (accountIds.isEmpty()) return@withContext emptyList()
+        val adultFlag = if (includeAdult) 1 else 0
+        val q = query.trim()
+        val rows = if (q.isEmpty()) {
+            db.vodSeriesDao().querySeries(accountIds, categoryId, adultFlag, limit)
+        } else {
+            db.vodSeriesDao().searchSeries(accountIds, categoryId, adultFlag, q, limit)
+        }
+        rows.map { it.toDomain() }
+    }
+
+    suspend fun fetchVodMovieDetails(movie: IptvVodMovie): IptvVodMovieDetails = withContext(Dispatchers.IO) {
+        val cacheKey = "${movie.accountId}|${movie.itemKey}"
+        movieDetailCache[cacheKey]?.let { return@withContext it }
+
+        val acc = db.accountDao().getById(movie.accountId)
+        if (acc == null || acc.type != IptvAccountType.XTREAM.name) {
+            return@withContext IptvVodMovieDetails(movie = movie)
+        }
+        val creds = credentialsFor(acc) ?: return@withContext IptvVodMovieDetails(movie = movie)
+        cachedUserAgent = settingsStore.current().userAgent
+
+        val res = xtreamClient.getVodInfo(acc.id, creds, movie.streamId)
+        val details = when (res) {
+            is XtreamResult.Success -> {
+                val d = res.data
+                IptvVodMovieDetails(
+                    movie = movie,
+                    plot = d.plot,
+                    genre = d.genre,
+                    releaseDate = d.releaseDate,
+                    duration = d.duration,
+                    durationSecs = d.durationSecs,
+                    cast = d.cast,
+                    director = d.director,
+                    backdropUrl = d.backdropUrl,
+                    rating = d.rating ?: movie.rating,
+                    containerExtension = d.containerExtension ?: movie.containerExtension,
+                )
+            }
+            is XtreamResult.Error -> IptvVodMovieDetails(movie = movie)
+        }
+        if (movieDetailCache.size > 80) movieDetailCache.clear()
+        movieDetailCache[cacheKey] = details
+        details
+    }
+
+    suspend fun fetchVodSeriesDetails(series: IptvVodSeries): Result<IptvVodSeriesDetails> = withContext(Dispatchers.IO) {
+        val cacheKey = "${series.accountId}|${series.itemKey}"
+        seriesDetailCache[cacheKey]?.let { return@withContext Result.success(it) }
+
+        val acc = db.accountDao().getById(series.accountId)
+            ?: return@withContext Result.failure(IllegalArgumentException("Account not found"))
+        val creds = credentialsFor(acc)
+            ?: return@withContext Result.failure(IllegalStateException("Missing provider credentials"))
+        cachedUserAgent = settingsStore.current().userAgent
+
+        when (val res = xtreamClient.getSeriesInfo(acc.id, creds, series.seriesId)) {
+            is XtreamResult.Success -> {
+                val d = res.data
+                val details = IptvVodSeriesDetails(
+                    series = series,
+                    plot = d.plot ?: series.plot,
+                    genre = d.genre ?: series.genre,
+                    releaseDate = d.releaseDate ?: series.releaseDate,
+                    cast = d.cast,
+                    director = d.director,
+                    backdropUrl = d.backdropUrl ?: series.backdropUrl,
+                    rating = d.rating ?: series.rating,
+                    episodesBySeason = d.episodesBySeason.mapValues { (_, list) ->
+                        list.map { ep ->
+                            IptvVodEpisode(
+                                id = ep.id,
+                                seasonNumber = ep.seasonNumber,
+                                episodeNumber = ep.episodeNumber,
+                                title = ep.title,
+                                containerExtension = ep.containerExtension,
+                                plot = ep.plot,
+                                duration = ep.duration,
+                                durationSecs = ep.durationSecs,
+                                stillUrl = ep.stillUrl,
+                            )
+                        }
+                    },
+                )
+                if (seriesDetailCache.size > 40) seriesDetailCache.clear()
+                seriesDetailCache[cacheKey] = details
+                Result.success(details)
+            }
+            is XtreamResult.Error -> Result.failure(IllegalStateException(res.message))
+        }
+    }
+
+    suspend fun resolveVodMovieStream(
+        movie: IptvVodMovie,
+        containerOverride: String? = null,
+    ): ResolvedStreamRequest? = withContext(Dispatchers.IO) {
+        val acc = db.accountDao().getById(movie.accountId) ?: return@withContext null
+        val settings = settingsStore.current()
+        val headers = buildMap {
+            put("User-Agent", movie.userAgent?.takeIf { it.isNotBlank() } ?: settings.userAgent)
+            movie.referrer?.takeIf { it.isNotBlank() }?.let { put("Referer", it) }
+        }
+        val ext = containerOverride?.takeIf { it.isNotBlank() } ?: movie.containerExtension
+        when (IptvAccountType.valueOf(acc.type)) {
+            IptvAccountType.XTREAM -> {
+                val creds = credentialsFor(acc) ?: return@withContext null
+                val url = XtreamEndpoint.VodStream(movie.streamId, ext).buildUrl(creds)
+                ResolvedStreamRequest(
+                    url = url,
+                    headers = headers,
+                    isLive = false,
+                    protocolLabel = "VOD · .${ext.lowercase()}",
+                    containerLabel = ext.uppercase(),
+                    providerLabel = acc.name,
+                )
+            }
+            IptvAccountType.M3U -> {
+                val url = movie.streamUrl ?: return@withContext null
+                ResolvedStreamRequest(
+                    url = url,
+                    headers = headers,
+                    isLive = false,
+                    protocolLabel = "VOD · .${ext.lowercase()}",
+                    containerLabel = ext.uppercase(),
+                    providerLabel = acc.name,
+                )
+            }
+        }
+    }
+
+    suspend fun resolveVodEpisodeStream(
+        series: IptvVodSeries,
+        episode: IptvVodEpisode,
+    ): ResolvedStreamRequest? = withContext(Dispatchers.IO) {
+        val acc = db.accountDao().getById(series.accountId) ?: return@withContext null
+        val settings = settingsStore.current()
+        val headers = mapOf("User-Agent" to settings.userAgent)
+        if (!episode.streamUrl.isNullOrBlank()) {
+            return@withContext ResolvedStreamRequest(
+                url = episode.streamUrl!!,
+                headers = headers,
+                isLive = false,
+                protocolLabel = "Series · .${episode.containerExtension.lowercase()}",
+                containerLabel = episode.containerExtension.uppercase(),
+                providerLabel = acc.name,
+            )
+        }
+        val creds = credentialsFor(acc) ?: return@withContext null
+        val url = XtreamEndpoint.SeriesEpisodeStream(episode.id, episode.containerExtension).buildUrl(creds)
+        ResolvedStreamRequest(
+            url = url,
+            headers = headers,
+            isLive = false,
+            protocolLabel = "Series · .${episode.containerExtension.lowercase()}",
+            containerLabel = episode.containerExtension.uppercase(),
+            providerLabel = acc.name,
+        )
+    }
+
+    suspend fun getVodProgress(accountId: String, contentKey: String): IptvVodResumeProgress? =
+        withContext(Dispatchers.IO) {
+            db.vodProgressDao().get(accountId, contentKey)?.toDomain()
+        }
+
+    suspend fun saveVodProgress(
+        accountId: String,
+        contentKey: String,
+        positionMs: Long,
+        durationMs: Long,
+    ) = withContext(Dispatchers.IO) {
+        if (durationMs <= 0L) return@withContext
+        val ratio = positionMs.toFloat() / durationMs.toFloat()
+        if (ratio >= 0.94f) {
+            // Finished watching — clear resume marker so replays start at 0:00
+            db.vodProgressDao().delete(accountId, contentKey)
+        } else if (positionMs >= 10_000L) {
+            db.vodProgressDao().upsert(
+                IptvVodProgressEntity(
+                    accountId = accountId,
+                    contentKey = contentKey,
+                    positionMs = positionMs,
+                    durationMs = durationMs,
+                    updatedAtMs = clockMs(),
+                ),
+            )
+        }
     }
 
     // --- Channel/Category Preferences & Reminders ---
@@ -1090,6 +1565,7 @@ class IptvRepository(
 
     companion object {
         const val MANUAL_REFRESH_COOLDOWN_MS = 5L * 60L * 1000L
+        const val VOD_REFRESH_INTERVAL_MS = 24L * 60L * 60L * 1000L
 
         fun defaultIptvOkHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
@@ -1186,4 +1662,55 @@ private fun IptvReminderEntity.toDomain() = IptvReminder(
     programTitle = programTitle,
     startUtcMs = startUtcMs,
     endUtcMs = endUtcMs,
+)
+
+private fun IptvVodCategoryEntity.toDomain() = IptvVodCategory(
+    accountId = accountId,
+    kind = runCatching { IptvVodKind.valueOf(kind) }.getOrDefault(IptvVodKind.MOVIE),
+    categoryId = categoryId,
+    name = name,
+    sortOrder = sortOrder,
+    isAdult = isAdult,
+)
+
+private fun IptvVodMovieEntity.toDomain() = IptvVodMovie(
+    accountId = accountId,
+    itemKey = itemKey,
+    streamId = streamId,
+    name = name,
+    categoryId = categoryId,
+    containerExtension = containerExtension,
+    streamUrl = streamUrl,
+    posterUrl = posterUrl,
+    rating = rating,
+    addedEpochMs = addedEpochMs,
+    isAdult = isAdult,
+    userAgent = userAgent,
+    referrer = referrer,
+    sortOrder = sortOrder,
+)
+
+private fun IptvVodSeriesEntity.toDomain() = IptvVodSeries(
+    accountId = accountId,
+    itemKey = itemKey,
+    seriesId = seriesId,
+    name = name,
+    categoryId = categoryId,
+    posterUrl = posterUrl,
+    backdropUrl = backdropUrl,
+    plot = plot,
+    genre = genre,
+    releaseDate = releaseDate,
+    rating = rating,
+    lastModifiedMs = lastModifiedMs,
+    isAdult = isAdult,
+    sortOrder = sortOrder,
+)
+
+private fun IptvVodProgressEntity.toDomain() = IptvVodResumeProgress(
+    accountId = accountId,
+    contentKey = contentKey,
+    positionMs = positionMs,
+    durationMs = durationMs,
+    updatedAtMs = updatedAtMs,
 )

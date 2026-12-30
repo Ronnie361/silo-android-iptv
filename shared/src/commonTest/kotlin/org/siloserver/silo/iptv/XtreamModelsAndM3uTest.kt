@@ -99,6 +99,69 @@ class XtreamModelsAndM3uTest {
         assertEquals("Sky News", second.name)
         assertEquals("UK | News", second.groupName)
         assertEquals(102, second.number)
+        assertTrue(result.vodItems.isEmpty())
+
+        // Opt-in includeVod = true captures /movie/ and /series/ without polluting live channels
+        val withVod = M3uParser.parse(m3u, includeVod = true)
+        assertEquals(2, withVod.channels.size)
+        assertEquals(2, withVod.vodItems.size)
+        assertEquals("Some VOD Movie", withVod.vodItems[0].name)
+        assertFalse(withVod.vodItems[0].isSeries)
+        assertEquals("Some Series Ep", withVod.vodItems[1].name)
+        assertTrue(withVod.vodItems[1].isSeries)
+    }
+
+    @Test
+    fun parsesXtreamVodAndSeriesPayloadsLossily() {
+        val vodList = XtreamJsonParser.parseVodStreams(
+            """
+            [
+              {"stream_id": 501, "name": "Interstellar (2014)", "category_id": "10", "container_extension": "mkv", "stream_icon": "https://img/inter.jpg", "rating": "8.7", "added": "1700000000"},
+              {"name": "Broken No Id"}
+            ]
+            """.trimIndent(),
+        )
+        assertEquals(1, vodList.size)
+        assertEquals(501, vodList[0].streamId)
+        assertEquals("mkv", vodList[0].containerExtension)
+        assertEquals("8.7", vodList[0].rating)
+
+        val vodInfo = XtreamJsonParser.parseVodInfo(
+            """
+            {
+              "info": {
+                "plot": "A team travels through a wormhole.",
+                "genre": "Sci-Fi",
+                "releasedate": "2014-11-07",
+                "duration": "02:49:00",
+                "duration_secs": 10140,
+                "backdrop_path": ["https://img/bg.jpg"]
+              },
+              "movie_data": {"container_extension": "mp4"}
+            }
+            """.trimIndent(),
+        )
+        assertEquals("Sci-Fi", vodInfo.genre)
+        assertEquals(10140, vodInfo.durationSecs)
+        assertEquals("https://img/bg.jpg", vodInfo.backdropUrl)
+        assertEquals("mp4", vodInfo.containerExtension)
+
+        val seriesInfo = XtreamJsonParser.parseSeriesInfo(
+            """
+            {
+              "info": {"plot": "Chemistry teacher turns.", "genre": "Drama", "rating": "9.5"},
+              "episodes": {
+                "1": [
+                  {"id": "9001", "episode_num": 1, "title": "Pilot", "container_extension": "mp4", "season": 1, "info": {"duration": "58m"}},
+                  {"id": "9002", "episode_num": "2", "title": "Cat's in the Bag", "container_extension": "mkv", "season": 1}
+                ]
+              }
+            }
+            """.trimIndent(),
+        )
+        assertEquals("Drama", seriesInfo.genre)
+        assertEquals(2, seriesInfo.episodesBySeason[1]?.size)
+        assertEquals("9001", seriesInfo.episodesBySeason[1]?.first()?.id)
     }
 
     @Test

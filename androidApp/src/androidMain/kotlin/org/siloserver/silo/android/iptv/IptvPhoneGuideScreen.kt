@@ -106,6 +106,7 @@ fun IptvPhoneGuideScreen(
     onToggleFavorite: (IptvChannel) -> Unit,
     onOpenSearch: () -> Unit,
     onOpenSettings: () -> Unit,
+    headerSwitcher: (@Composable () -> Unit)? = null,
 ) {
     var showTimelineGrid by remember { mutableStateOf(false) }
     var showGroupPicker by remember { mutableStateOf(false) }
@@ -165,6 +166,8 @@ fun IptvPhoneGuideScreen(
                 Icon(Icons.Rounded.Settings, contentDescription = "Live TV Settings", tint = Color.White)
             }
         }
+
+        headerSwitcher?.invoke()
 
         // IPTV Group Dropdown Bar + dedicated Group Search trigger
         Row(

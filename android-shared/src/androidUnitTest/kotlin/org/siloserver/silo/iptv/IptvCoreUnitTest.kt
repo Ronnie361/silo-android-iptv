@@ -231,4 +231,90 @@ class IptvCoreUnitTest {
             lanServer.stop()
         }
     }
+
+    @Test
+    fun optInIptvVodMakesZeroRequestsWhenDisabledAndSyncsMoviesAndSeriesWhenEnabled() = runTest {
+        val vodRequests = AtomicInteger(0)
+        val fixedNow = IptvGuideTimeline.parseXmltvTimestamp("20261226071500 +0000")!!
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                if (path.contains("get_vod") || path.contains("get_series")) {
+                    vodRequests.incrementAndGet()
+                }
+                return when {
+                    path.contains("action=get_live_categories") ->
+                        MockResponse().setBody("""[{"category_id":"1","category_name":"UK"}]""")
+                    path.contains("action=get_live_streams") ->
+                        MockResponse().setBody("""[{"num":1,"name":"BBC One","stream_id":1,"category_id":"1"}]""")
+                    path.contains("action=get_vod_categories") ->
+                        MockResponse().setBody("""[{"category_id":"10","category_name":"Action Movies"}]""")
+                    path.contains("action=get_vod_streams") ->
+                        MockResponse().setBody("""[{"stream_id":501,"name":"Dune","category_id":"10","container_extension":"mkv","rating":"8.2"}]""")
+                    path.contains("action=get_vod_info") ->
+                        MockResponse().setBody("""{"info":{"plot":"Desert planet.","genre":"Sci-Fi","duration":"02:35:00"},"movie_data":{"container_extension":"mkv"}}""")
+                    path.contains("action=get_series_categories") ->
+                        MockResponse().setBody("""[{"category_id":"20","category_name":"Drama Series"}]""")
+                    path.contains("action=get_series_info") ->
+                        MockResponse().setBody("""{"info":{"plot":"Family drama."},"episodes":{"1":[{"id":"9001","episode_num":1,"title":"Pilot","container_extension":"mp4","season":1}]}}""")
+                    path.contains("action=get_series") ->
+                        MockResponse().setBody("""[{"series_id":77,"name":"Succession","category_id":"20","rating":"8.9"}]""")
+                    path.startsWith("/xmltv.php") ->
+                        MockResponse().setBody("""<tv></tv>""")
+                    path.startsWith("/player_api.php") ->
+                        MockResponse().setBody("""{"user_info":{"auth":1,"status":"Active"},"server_info":{"timezone":"UTC"}}""")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val settingsStore = IptvSettingsStore(context)
+        settingsStore.setVodEnabled(false)
+        val repo = IptvRepository(
+            context = context,
+            db = db,
+            credentialStore = InMemoryIptvCredentialStore(),
+            settingsStore = settingsStore,
+            clockMs = { fixedNow },
+        )
+
+        val account = repo.addXtreamAccount(
+            name = "Home Provider",
+            serverUrl = server.url("/").toString(),
+            username = "silo_user",
+            password = "secret",
+        ).getOrThrow()
+
+        // Default OFF: syncVodIfDue must make 0 VOD/Series requests
+        repo.syncVodIfDue(force = true)
+        assertEquals(0, vodRequests.get())
+
+        // Opt-in ON: syncs Movies + Series (4 requests: vod cats, vod streams, series cats, series list)
+        settingsStore.setVodEnabled(true)
+        assertTrue(repo.syncVodIfDue(force = true).isSuccess)
+        assertEquals(4, vodRequests.get())
+
+        val movies = repo.queryVodMovies(listOf(account.id), null, "", includeAdult = false)
+        assertEquals(1, movies.size)
+        assertEquals("Dune", movies[0].name)
+
+        val movieDetails = repo.fetchVodMovieDetails(movies[0])
+        assertEquals("Desert planet.", movieDetails.plot)
+        val movieUrl = repo.resolveVodMovieStream(movies[0], movieDetails.containerExtension)!!.url
+        assertTrue(movieUrl.endsWith("/movie/silo_user/secret/501.mkv"))
+
+        val seriesList = repo.queryVodSeries(listOf(account.id), null, "", includeAdult = false)
+        assertEquals(1, seriesList.size)
+        val seriesDetails = repo.fetchVodSeriesDetails(seriesList[0]).getOrThrow()
+        val ep = seriesDetails.episodesBySeason[1]!!.single()
+        val epUrl = repo.resolveVodEpisodeStream(seriesList[0], ep)!!.url
+        assertTrue(epUrl.endsWith("/series/silo_user/secret/9001.mp4"))
+
+        // Resume progress saves and clears when completed (>= 94%)
+        repo.saveVodProgress(account.id, movies[0].itemKey, 120_000L, 600_000L)
+        assertEquals(120_000L, repo.getVodProgress(account.id, movies[0].itemKey)?.positionMs)
+        repo.saveVodProgress(account.id, movies[0].itemKey, 580_000L, 600_000L)
+        assertEquals(null, repo.getVodProgress(account.id, movies[0].itemKey))
+    }
 }

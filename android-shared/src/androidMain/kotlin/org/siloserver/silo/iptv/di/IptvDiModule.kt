@@ -12,6 +12,7 @@ import org.siloserver.silo.iptv.store.IptvSettingsStore
 import org.siloserver.silo.common.player.ExoBackBufferStore
 import org.siloserver.silo.iptv.SiloIptvAccountScopeProvider
 import org.siloserver.silo.iptv.viewmodel.IptvGuideViewModel
+import org.siloserver.silo.iptv.viewmodel.IptvVodViewModel
 import org.siloserver.silo.network.ServerRegistry
 
 /**
@@ -41,4 +42,5 @@ val iptvModule = module {
         )
     }
     viewModel { IptvGuideViewModel(repository = get()) }
+    viewModel { IptvVodViewModel(repository = get()) }
 }

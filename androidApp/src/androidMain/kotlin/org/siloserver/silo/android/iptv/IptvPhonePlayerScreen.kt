@@ -56,6 +56,7 @@ import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Replay10
+import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material.icons.rounded.Tune
@@ -63,6 +64,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -363,7 +366,7 @@ fun IptvPhonePlayerScreen(
         val isErrorPhase = state.phase == IptvPlaybackPhase.ERROR
         val overlayShowing = controlsVisible && activeSheet == PhonePlayerSheet.NONE
         val phaseMessage = when (state.phase) {
-            IptvPlaybackPhase.CONNECTING -> "Tuning ${state.channel?.name ?: "channel"}…"
+            IptvPlaybackPhase.CONNECTING -> if (state.isVodMode) "Loading ${state.vodTitle ?: "video"}…" else "Tuning ${state.channel?.name ?: "channel"}…"
             IptvPlaybackPhase.BUFFERING -> "Buffering…"
             IptvPlaybackPhase.RECONNECTING -> state.errorMessage ?: "Reconnecting…"
             IptvPlaybackPhase.ERROR -> state.errorMessage ?: "Playback error"
@@ -429,34 +432,52 @@ fun IptvPhonePlayerScreen(
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "CH ${state.channel?.number ?: "–"} · ${state.channel?.name ?: ""}",
+                            text = if (state.isVodMode) {
+                                state.vodTitle ?: "IPTV VOD"
+                            } else {
+                                "CH ${state.channel?.number ?: "–"} · ${state.channel?.name ?: ""}"
+                            },
                             color = Color.White,
                             fontSize = 15.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        state.currentProgram?.let { prog ->
-                            Text(
-                                text = "${prog.title} · ${IptvGuideTimeline.formatClockHm(prog.startUtcMs)}–${IptvGuideTimeline.formatClockHm(prog.endUtcMs)}",
-                                color = IptvDesignTokens.TextSecondary,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                        if (state.isVodMode) {
+                            state.vodSubtitle?.takeIf { it.isNotBlank() }?.let { sub ->
+                                Text(
+                                    text = sub,
+                                    color = IptvDesignTokens.TextSecondary,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        } else {
+                            state.currentProgram?.let { prog ->
+                                Text(
+                                    text = "${prog.title} · ${IptvGuideTimeline.formatClockHm(prog.startUtcMs)}–${IptvGuideTimeline.formatClockHm(prog.endUtcMs)}",
+                                    color = IptvDesignTokens.TextSecondary,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
-                    state.channel?.let { ch ->
-                        IconButton(onClick = { onToggleFavorite(ch) }) {
-                            Icon(
-                                imageVector = if (isFavorite) Icons.Rounded.Star else Icons.Rounded.StarBorder,
-                                contentDescription = "Favourite",
-                                tint = if (isFavorite) IptvDesignTokens.WarningYellow else Color.White,
-                            )
+                    if (!state.isVodMode) {
+                        state.channel?.let { ch ->
+                            IconButton(onClick = { onToggleFavorite(ch) }) {
+                                Icon(
+                                    imageVector = if (isFavorite) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                                    contentDescription = "Favourite",
+                                    tint = if (isFavorite) IptvDesignTokens.WarningYellow else Color.White,
+                                )
+                            }
                         }
-                    }
-                    IconButton(onClick = { activeSheet = PhonePlayerSheet.CHANNELS }) {
-                        Icon(Icons.Rounded.GridView, contentDescription = "Channels", tint = Color.White)
+                        IconButton(onClick = { activeSheet = PhonePlayerSheet.CHANNELS }) {
+                            Icon(Icons.Rounded.GridView, contentDescription = "Channels", tint = Color.White)
+                        }
                     }
                     IconButton(onClick = { activeSheet = PhonePlayerSheet.MENU }) {
                         Icon(Icons.Rounded.Tune, contentDescription = "Playback menu", tint = Color.White)
@@ -474,8 +495,10 @@ fun IptvPhonePlayerScreen(
                             horizontalArrangement = Arrangement.spacedBy(18.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            IconButton(onClick = { controller.zapPrevious(); lastTapMs = System.currentTimeMillis() }) {
-                                Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Previous channel", tint = Color.White, modifier = Modifier.size(30.dp))
+                            if (!state.isVodMode) {
+                                IconButton(onClick = { controller.zapPrevious(); lastTapMs = System.currentTimeMillis() }) {
+                                    Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Previous channel", tint = Color.White, modifier = Modifier.size(30.dp))
+                                }
                             }
                             IconButton(onClick = { controller.seekRelative(-10_000L); lastTapMs = System.currentTimeMillis() }) {
                                 Icon(Icons.Rounded.Replay10, contentDescription = "Rewind 10s", tint = Color.White, modifier = Modifier.size(32.dp))
@@ -511,8 +534,14 @@ fun IptvPhonePlayerScreen(
                             ) {
                                 Icon(Icons.Rounded.Forward30, contentDescription = "Forward 30s", tint = Color.White, modifier = Modifier.size(32.dp))
                             }
-                            IconButton(onClick = { controller.zapNext(); lastTapMs = System.currentTimeMillis() }) {
-                                Icon(Icons.Rounded.KeyboardArrowUp, contentDescription = "Next channel", tint = Color.White, modifier = Modifier.size(30.dp))
+                            if (!state.isVodMode) {
+                                IconButton(onClick = { controller.zapNext(); lastTapMs = System.currentTimeMillis() }) {
+                                    Icon(Icons.Rounded.KeyboardArrowUp, contentDescription = "Next channel", tint = Color.White, modifier = Modifier.size(30.dp))
+                                }
+                            } else if (state.hasNextVodEpisode) {
+                                IconButton(onClick = { controller.playNextVodEpisode(); lastTapMs = System.currentTimeMillis() }) {
+                                    Icon(Icons.Rounded.SkipNext, contentDescription = "Next episode", tint = Color.White, modifier = Modifier.size(30.dp))
+                                }
                             }
                         }
                         if (isBufferingPhase) {
@@ -534,37 +563,85 @@ fun IptvPhonePlayerScreen(
                     }
                 }
 
-                // Bottom live bar
+                // Bottom live / VOD bar
                 Column(modifier = Modifier.align(Alignment.BottomStart).fillMaxWidth()) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        val atEdge = state.isLiveMode && state.isAtLiveEdge
-                        Row(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(if (atEdge) IptvDesignTokens.LiveRed else IptvDesignTokens.Surface2)
-                                .clickable { controller.goLive(); lastTapMs = System.currentTimeMillis() }
-                                .padding(horizontal = 12.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        ) {
-                            Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(if (atEdge) Color.White else IptvDesignTokens.LiveRed))
-                            Text(if (atEdge) "LIVE" else "Go Live", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                        }
-                        state.stats.formatBadge?.let {
-                            Text(it, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                        }
-                        state.stats.fpsBadge?.let {
-                            Text(it, color = IptvDesignTokens.TextSecondary, fontSize = 11.sp)
-                        }
-                        Spacer(Modifier.weight(1f))
-                        state.nextProgram?.let { upNext ->
-                            Text(
-                                text = "Up Next: ${upNext.title}",
-                                color = IptvDesignTokens.TextSecondary,
-                                fontSize = 11.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                    if (state.isVodMode) {
+                        val durMs = state.catchUpDurationMs.coerceAtLeast(0L)
+                        val posMs = state.catchUpPositionMs.coerceIn(0L, durMs.coerceAtLeast(1L))
+                        if (durMs > 0L) {
+                            Slider(
+                                value = (posMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f),
+                                onValueChange = { frac ->
+                                    controller.seekTo((frac * durMs).toLong())
+                                    lastTapMs = System.currentTimeMillis()
+                                },
+                                colors = SliderDefaults.colors(
+                                    thumbColor = Color.White,
+                                    activeTrackColor = Color.White,
+                                    inactiveTrackColor = Color.White.copy(alpha = 0.28f),
+                                ),
+                                modifier = Modifier.fillMaxWidth().height(28.dp),
                             )
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "${formatVodDurationMs(posMs)} / ${if (durMs > 0L) formatVodDurationMs(durMs) else "--:--"}",
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            state.stats.formatBadge?.let {
+                                Text(it, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            }
+                            state.stats.fpsBadge?.let {
+                                Text(it, color = IptvDesignTokens.TextSecondary, fontSize = 11.sp)
+                            }
+                            Spacer(Modifier.weight(1f))
+                            if (state.hasNextVodEpisode) {
+                                Text(
+                                    text = "Next Episode ›",
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(IptvDesignTokens.Surface2)
+                                        .clickable { controller.playNextVodEpisode(); lastTapMs = System.currentTimeMillis() }
+                                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
+                    } else {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            val atEdge = state.isLiveMode && state.isAtLiveEdge
+                            Row(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(if (atEdge) IptvDesignTokens.LiveRed else IptvDesignTokens.Surface2)
+                                    .clickable { controller.goLive(); lastTapMs = System.currentTimeMillis() }
+                                    .padding(horizontal = 12.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(if (atEdge) Color.White else IptvDesignTokens.LiveRed))
+                                Text(if (atEdge) "LIVE" else "Go Live", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                            state.stats.formatBadge?.let {
+                                Text(it, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            }
+                            state.stats.fpsBadge?.let {
+                                Text(it, color = IptvDesignTokens.TextSecondary, fontSize = 11.sp)
+                            }
+                            Spacer(Modifier.weight(1f))
+                            state.nextProgram?.let { upNext ->
+                                Text(
+                                    text = "Up Next: ${upNext.title}",
+                                    color = IptvDesignTokens.TextSecondary,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
                 }

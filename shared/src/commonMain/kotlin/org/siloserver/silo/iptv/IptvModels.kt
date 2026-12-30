@@ -214,3 +214,107 @@ object IptvAdultDetector {
         return adultKeywords.any { lower.contains(it) }
     }
 }
+
+// --- Opt-in IPTV VOD (Movies & Series) domain models ---
+
+@Serializable
+enum class IptvVodKind {
+    MOVIE,
+    SERIES,
+}
+
+@Serializable
+data class IptvVodCategory(
+    val accountId: String,
+    val kind: IptvVodKind,
+    val categoryId: String,
+    val name: String,
+    val sortOrder: Int = 0,
+    val isAdult: Boolean = false,
+)
+
+@Serializable
+data class IptvVodMovie(
+    val accountId: String,
+    val itemKey: String,
+    val streamId: Int,
+    val name: String,
+    val categoryId: String,
+    val containerExtension: String = "mp4",
+    val streamUrl: String? = null,
+    val posterUrl: String? = null,
+    val rating: String? = null,
+    val addedEpochMs: Long? = null,
+    val isAdult: Boolean = false,
+    val userAgent: String? = null,
+    val referrer: String? = null,
+    val sortOrder: Int = 0,
+)
+
+@Serializable
+data class IptvVodSeries(
+    val accountId: String,
+    val itemKey: String,
+    val seriesId: Int,
+    val name: String,
+    val categoryId: String,
+    val posterUrl: String? = null,
+    val backdropUrl: String? = null,
+    val plot: String? = null,
+    val genre: String? = null,
+    val releaseDate: String? = null,
+    val rating: String? = null,
+    val lastModifiedMs: Long? = null,
+    val isAdult: Boolean = false,
+    val sortOrder: Int = 0,
+)
+
+data class IptvVodMovieDetails(
+    val movie: IptvVodMovie,
+    val plot: String? = null,
+    val genre: String? = null,
+    val releaseDate: String? = null,
+    val duration: String? = null,
+    val durationSecs: Int? = null,
+    val cast: String? = null,
+    val director: String? = null,
+    val backdropUrl: String? = null,
+    val rating: String? = movie.rating,
+    val containerExtension: String = movie.containerExtension,
+)
+
+data class IptvVodEpisode(
+    val id: String,
+    val seasonNumber: Int,
+    val episodeNumber: Int,
+    val title: String,
+    val containerExtension: String = "mp4",
+    val streamUrl: String? = null,
+    val plot: String? = null,
+    val duration: String? = null,
+    val durationSecs: Int? = null,
+    val stillUrl: String? = null,
+)
+
+data class IptvVodSeriesDetails(
+    val series: IptvVodSeries,
+    val plot: String? = series.plot,
+    val genre: String? = series.genre,
+    val releaseDate: String? = series.releaseDate,
+    val cast: String? = null,
+    val director: String? = null,
+    val backdropUrl: String? = series.backdropUrl,
+    val rating: String? = series.rating,
+    val episodesBySeason: Map<Int, List<IptvVodEpisode>> = emptyMap(),
+)
+
+data class IptvVodResumeProgress(
+    val accountId: String,
+    val contentKey: String,
+    val positionMs: Long,
+    val durationMs: Long,
+    val updatedAtMs: Long,
+) {
+    val fraction: Float
+        get() = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
+}

@@ -264,3 +264,118 @@ interface IptvRequestLogDao {
     @Query("DELETE FROM iptv_request_logs WHERE accountId = :accountId")
     suspend fun deleteByAccount(accountId: String)
 }
+
+@Dao
+interface IptvVodCategoryDao {
+    @Query("SELECT * FROM iptv_vod_categories WHERE kind = :kind ORDER BY sortOrder ASC, name ASC")
+    fun observeByKind(kind: String): Flow<List<IptvVodCategoryEntity>>
+
+    @Query("SELECT * FROM iptv_vod_categories ORDER BY sortOrder ASC, name ASC")
+    fun observeAll(): Flow<List<IptvVodCategoryEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(categories: List<IptvVodCategoryEntity>)
+
+    @Query("DELETE FROM iptv_vod_categories WHERE accountId = :accountId")
+    suspend fun deleteByAccount(accountId: String)
+
+    @Transaction
+    suspend fun replaceForAccount(accountId: String, categories: List<IptvVodCategoryEntity>) {
+        deleteByAccount(accountId)
+        categories.chunked(500).forEach { upsertAll(it) }
+    }
+}
+
+@Dao
+interface IptvVodMovieDao {
+    @Query("SELECT * FROM iptv_vod_movies ORDER BY sortOrder ASC")
+    fun observeAll(): Flow<List<IptvVodMovieEntity>>
+
+    @Query("SELECT * FROM iptv_vod_movies WHERE accountId IN (:accountIds) AND (:categoryId IS NULL OR categoryId = :categoryId) AND (:includeAdult = 1 OR isAdult = 0) ORDER BY sortOrder ASC LIMIT :limit")
+    suspend fun queryMovies(
+        accountIds: List<String>,
+        categoryId: String?,
+        includeAdult: Int,
+        limit: Int = 500,
+    ): List<IptvVodMovieEntity>
+
+    @Query("SELECT * FROM iptv_vod_movies WHERE accountId IN (:accountIds) AND (:categoryId IS NULL OR categoryId = :categoryId) AND (:includeAdult = 1 OR isAdult = 0) AND name LIKE '%' || :query || '%' ORDER BY sortOrder ASC LIMIT :limit")
+    suspend fun searchMovies(
+        accountIds: List<String>,
+        categoryId: String?,
+        includeAdult: Int,
+        query: String,
+        limit: Int = 200,
+    ): List<IptvVodMovieEntity>
+
+    @Query("SELECT COUNT(*) FROM iptv_vod_movies WHERE accountId IN (:accountIds)")
+    suspend fun countForAccounts(accountIds: List<String>): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertBatch(movies: List<IptvVodMovieEntity>)
+
+    @Query("DELETE FROM iptv_vod_movies WHERE accountId = :accountId")
+    suspend fun deleteByAccount(accountId: String)
+
+    @Transaction
+    suspend fun replaceForAccount(accountId: String, movies: List<IptvVodMovieEntity>) {
+        deleteByAccount(accountId)
+        movies.chunked(500).forEach { upsertBatch(it) }
+    }
+}
+
+@Dao
+interface IptvVodSeriesDao {
+    @Query("SELECT * FROM iptv_vod_series ORDER BY sortOrder ASC")
+    fun observeAll(): Flow<List<IptvVodSeriesEntity>>
+
+    @Query("SELECT * FROM iptv_vod_series WHERE accountId IN (:accountIds) AND (:categoryId IS NULL OR categoryId = :categoryId) AND (:includeAdult = 1 OR isAdult = 0) ORDER BY sortOrder ASC LIMIT :limit")
+    suspend fun querySeries(
+        accountIds: List<String>,
+        categoryId: String?,
+        includeAdult: Int,
+        limit: Int = 500,
+    ): List<IptvVodSeriesEntity>
+
+    @Query("SELECT * FROM iptv_vod_series WHERE accountId IN (:accountIds) AND (:categoryId IS NULL OR categoryId = :categoryId) AND (:includeAdult = 1 OR isAdult = 0) AND name LIKE '%' || :query || '%' ORDER BY sortOrder ASC LIMIT :limit")
+    suspend fun searchSeries(
+        accountIds: List<String>,
+        categoryId: String?,
+        includeAdult: Int,
+        query: String,
+        limit: Int = 200,
+    ): List<IptvVodSeriesEntity>
+
+    @Query("SELECT COUNT(*) FROM iptv_vod_series WHERE accountId IN (:accountIds)")
+    suspend fun countForAccounts(accountIds: List<String>): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertBatch(series: List<IptvVodSeriesEntity>)
+
+    @Query("DELETE FROM iptv_vod_series WHERE accountId = :accountId")
+    suspend fun deleteByAccount(accountId: String)
+
+    @Transaction
+    suspend fun replaceForAccount(accountId: String, series: List<IptvVodSeriesEntity>) {
+        deleteByAccount(accountId)
+        series.chunked(500).forEach { upsertBatch(it) }
+    }
+}
+
+@Dao
+interface IptvVodProgressDao {
+    @Query("SELECT * FROM iptv_vod_progress ORDER BY updatedAtMs DESC")
+    fun observeAll(): Flow<List<IptvVodProgressEntity>>
+
+    @Query("SELECT * FROM iptv_vod_progress WHERE accountId = :accountId AND contentKey = :contentKey LIMIT 1")
+    suspend fun get(accountId: String, contentKey: String): IptvVodProgressEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: IptvVodProgressEntity)
+
+    @Query("DELETE FROM iptv_vod_progress WHERE accountId = :accountId AND contentKey = :contentKey")
+    suspend fun delete(accountId: String, contentKey: String)
+
+    @Query("DELETE FROM iptv_vod_progress WHERE accountId = :accountId")
+    suspend fun deleteByAccount(accountId: String)
+}

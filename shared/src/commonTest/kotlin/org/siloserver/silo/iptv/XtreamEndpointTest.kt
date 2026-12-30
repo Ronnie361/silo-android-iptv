@@ -23,9 +23,9 @@ class XtreamEndpointTest {
     }
 
     @Test
-    fun noVodOrSeriesEndpointCanBeExpressed() {
+    fun liveEndpointsNeverHitVodAndOptInVodEndpointsBuildCleanUrls() {
         val creds = XtreamCredentials.parse("https://provider.example:8443", "user", "pass+1")!!
-        val allEndpoints: List<XtreamEndpoint> = listOf(
+        val liveEndpoints: List<XtreamEndpoint> = listOf(
             XtreamEndpoint.AccountInfo,
             XtreamEndpoint.LiveCategories,
             XtreamEndpoint.LiveStreams(null),
@@ -38,20 +38,47 @@ class XtreamEndpointTest {
             XtreamEndpoint.Timeshift(101, 1_700_000_000_000L, 60, "UTC", IptvStreamFormat.MPEG_TS),
         )
 
-        val forbiddenFragments = listOf("get_vod", "get_series", "/movie/", "/series/")
-        for (ep in allEndpoints) {
+        val vodFragments = listOf("get_vod", "get_series", "/movie/", "/series/")
+        for (ep in liveEndpoints) {
+            assertFalse(ep.isVodOrSeries)
             val url = ep.buildUrl(creds)
-            for (forbidden in forbiddenFragments) {
-                assertFalse(url.contains(forbidden, ignoreCase = true), "Forbidden '$forbidden' found in $url")
+            for (frag in vodFragments) {
+                assertFalse(url.contains(frag, ignoreCase = true), "Unexpected VOD fragment '$frag' in live URL $url")
             }
-            // Verify '+' in password is percent-encoded (%2B) and never left raw in query
             if (!ep.isStream) {
                 assertTrue(url.contains("pass%2B1"), "Expected encoded + in query URL: $url")
             }
-            // Log name must never contain credentials
             assertFalse(ep.logName.contains("user"))
             assertFalse(ep.logName.contains("pass"))
         }
+
+        val vodEndpoints: List<XtreamEndpoint> = listOf(
+            XtreamEndpoint.VodCategories,
+            XtreamEndpoint.VodStreams(null),
+            XtreamEndpoint.VodInfo(501),
+            XtreamEndpoint.SeriesCategories,
+            XtreamEndpoint.SeriesList("12"),
+            XtreamEndpoint.SeriesInfo(77),
+            XtreamEndpoint.VodStream(501, "mkv"),
+            XtreamEndpoint.SeriesEpisodeStream("9001", "mp4"),
+        )
+        for (ep in vodEndpoints) {
+            assertTrue(ep.isVodOrSeries)
+            val url = ep.buildUrl(creds)
+            assertFalse(ep.logName.contains("user"))
+            assertFalse(ep.logName.contains("pass"))
+            if (!ep.isStream) {
+                assertTrue(url.contains("pass%2B1"))
+            }
+        }
+        assertEquals(
+            "https://provider.example:8443/movie/user/pass%2B1/501.mkv",
+            XtreamEndpoint.VodStream(501, ".MKV").buildUrl(creds),
+        )
+        assertEquals(
+            "https://provider.example:8443/series/user/pass%2B1/9001.mp4",
+            XtreamEndpoint.SeriesEpisodeStream("9001", "mp4").buildUrl(creds),
+        )
     }
 
     @Test

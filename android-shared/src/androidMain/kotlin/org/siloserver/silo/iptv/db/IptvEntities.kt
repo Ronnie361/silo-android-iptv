@@ -23,6 +23,7 @@ data class IptvAccountEntity(
     val isTrial: Boolean = false,
     val lastChannelSyncMs: Long? = null,
     val lastEpgSyncMs: Long? = null,
+    val lastVodSyncMs: Long? = null,
     val epgEtag: String? = null,
     val epgLastModified: String? = null,
     val lastError: String? = null,
@@ -140,4 +141,82 @@ data class IptvRequestLogEntity(
     val durationMs: Long,
     val timestampMs: Long,
     val errorMessage: String? = null,
+)
+
+@Entity(
+    tableName = "iptv_vod_categories",
+    primaryKeys = ["accountId", "kind", "categoryId"],
+    indices = [Index(value = ["accountId", "kind", "sortOrder"])],
+)
+data class IptvVodCategoryEntity(
+    val accountId: String,
+    /** "MOVIE" or "SERIES" */
+    val kind: String,
+    val categoryId: String,
+    val name: String,
+    val sortOrder: Int = 0,
+    val isAdult: Boolean = false,
+)
+
+@Entity(
+    tableName = "iptv_vod_movies",
+    primaryKeys = ["accountId", "itemKey"],
+    indices = [
+        Index(value = ["accountId", "categoryId", "sortOrder"]),
+        Index(value = ["accountId", "addedEpochMs"]),
+    ],
+)
+data class IptvVodMovieEntity(
+    val accountId: String,
+    val itemKey: String,
+    val streamId: Int,
+    val name: String,
+    val categoryId: String,
+    val containerExtension: String = "mp4",
+    val streamUrl: String? = null,
+    val posterUrl: String? = null,
+    val rating: String? = null,
+    val addedEpochMs: Long? = null,
+    val isAdult: Boolean = false,
+    val userAgent: String? = null,
+    val referrer: String? = null,
+    val sortOrder: Int = 0,
+)
+
+@Entity(
+    tableName = "iptv_vod_series",
+    primaryKeys = ["accountId", "itemKey"],
+    indices = [
+        Index(value = ["accountId", "categoryId", "sortOrder"]),
+        Index(value = ["accountId", "lastModifiedMs"]),
+    ],
+)
+data class IptvVodSeriesEntity(
+    val accountId: String,
+    val itemKey: String,
+    val seriesId: Int,
+    val name: String,
+    val categoryId: String,
+    val posterUrl: String? = null,
+    val backdropUrl: String? = null,
+    val plot: String? = null,
+    val genre: String? = null,
+    val releaseDate: String? = null,
+    val rating: String? = null,
+    val lastModifiedMs: Long? = null,
+    val isAdult: Boolean = false,
+    val sortOrder: Int = 0,
+)
+
+@Entity(
+    tableName = "iptv_vod_progress",
+    primaryKeys = ["accountId", "contentKey"],
+    indices = [Index(value = ["updatedAtMs"])],
+)
+data class IptvVodProgressEntity(
+    val accountId: String,
+    val contentKey: String,
+    val positionMs: Long,
+    val durationMs: Long,
+    val updatedAtMs: Long,
 )

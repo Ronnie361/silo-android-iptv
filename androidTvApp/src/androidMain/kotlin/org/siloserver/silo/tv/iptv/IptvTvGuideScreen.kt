@@ -144,6 +144,7 @@ fun IptvTvGuideScreen(
     onOpenSearch: () -> Unit,
     onOpenSettings: () -> Unit,
     onRequestTopMenuFocus: () -> Unit,
+    sectionSwitcher: (@Composable (onMoveUpToTopMenu: () -> Unit) -> Unit)? = null,
 ) {
     val scope = rememberCoroutineScope()
     val horizontalScroll = rememberScrollState()
@@ -242,6 +243,17 @@ fun IptvTvGuideScreen(
                 .fillMaxSize()
                 .padding(top = contentTopInset),
         ) {
+            if (sectionSwitcher != null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = IptvDesignTokens.Tv.PageMargin),
+                ) {
+                    sectionSwitcher(onRequestTopMenuFocus)
+                }
+                Spacer(Modifier.height(6.dp))
+            }
+
             // --- Top Hero Banner (scoped to heroFlow + nowFlow) ---
             IptvGuideHeroSection(
                 heroFlow = heroFlow,
@@ -254,7 +266,7 @@ fun IptvTvGuideScreen(
                 onToggleFavorite = onToggleFavorite,
                 onToggleReminder = onToggleReminder,
                 onOpenSettings = onOpenSettings,
-                onMoveUpToTopMenu = onRequestTopMenuFocus,
+                onMoveUpToTopMenu = if (sectionSwitcher != null) null else onRequestTopMenuFocus,
                 onMoveDownToLowerPane = {
                     focusTransitionNonce++
                 },
@@ -462,7 +474,7 @@ private fun IptvGuideHeroSection(
     onToggleFavorite: (IptvChannel) -> Unit,
     onToggleReminder: (IptvChannel, IptvProgram) -> Unit,
     onOpenSettings: () -> Unit,
-    onMoveUpToTopMenu: () -> Unit,
+    onMoveUpToTopMenu: (() -> Unit)?,
     onMoveDownToLowerPane: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -486,8 +498,12 @@ private fun IptvGuideHeroSection(
                 if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                 when (ev.key) {
                     Key.DirectionUp -> {
-                        onMoveUpToTopMenu()
-                        true
+                        if (onMoveUpToTopMenu != null) {
+                            onMoveUpToTopMenu()
+                            true
+                        } else {
+                            false
+                        }
                     }
                     Key.DirectionDown -> {
                         onMoveDownToLowerPane()

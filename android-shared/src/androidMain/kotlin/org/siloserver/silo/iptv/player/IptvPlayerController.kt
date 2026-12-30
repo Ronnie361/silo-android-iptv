@@ -94,6 +94,11 @@ data class IptvPlayerUiState(
     val currentProgram: IptvProgram? = null,
     val nextProgram: IptvProgram? = null,
     val isLiveMode: Boolean = true,
+    val isVodMode: Boolean = false,
+    val vodTitle: String? = null,
+    val vodSubtitle: String? = null,
+    val vodContentKey: String? = null,
+    val hasNextVodEpisode: Boolean = false,
     val phase: IptvPlaybackPhase = IptvPlaybackPhase.IDLE,
     val isPlaying: Boolean = false,
     val isAtLiveEdge: Boolean = true,
@@ -151,6 +156,10 @@ class IptvPlayerController(
     private var reconnectJob: Job? = null
     private var currentStreamRequest: ResolvedStreamRequest? = null
     private var activeCatchUpProgram: IptvProgram? = null
+    private var activeVodAccountId: String? = null
+    private var activeVodContentKey: String? = null
+    private var activeVodNextEpisode: (() -> Unit)? = null
+    private var lastVodProgressSaveMs: Long = 0L
     private var startedAtMs: Long = 0L
     private var triedHlsFallback = false
     private var reconnectAttempts = 0
@@ -250,8 +259,12 @@ class IptvPlayerController(
         nextProgram: IptvProgram? = null,
     ) {
         scope.launch {
+            persistVodProgressNow()
             val prev = _state.value.channel?.takeIf { it.channelKey != channel.channelKey || it.accountId != channel.accountId }
             activeCatchUpProgram = null
+            activeVodAccountId = null
+            activeVodContentKey = null
+            activeVodNextEpisode = null
             triedHlsFallback = false
             reconnectAttempts = 0
             reconnectJob?.cancel()
@@ -264,6 +277,11 @@ class IptvPlayerController(
                     currentProgram = currentProgram,
                     nextProgram = nextProgram,
                     isLiveMode = true,
+                    isVodMode = false,
+                    vodTitle = null,
+                    vodSubtitle = null,
+                    vodContentKey = null,
+                    hasNextVodEpisode = false,
                     phase = IptvPlaybackPhase.CONNECTING,
                     isAtLiveEdge = true,
                     behindLiveMs = 0L,
@@ -295,8 +313,12 @@ class IptvPlayerController(
         categoryChannels: List<IptvChannel>,
     ) {
         scope.launch {
+            persistVodProgressNow()
             val prev = _state.value.channel?.takeIf { it.channelKey != channel.channelKey || it.accountId != channel.accountId }
             activeCatchUpProgram = program
+            activeVodAccountId = null
+            activeVodContentKey = null
+            activeVodNextEpisode = null
             triedHlsFallback = false
             reconnectAttempts = 0
             reconnectJob?.cancel()
@@ -309,6 +331,11 @@ class IptvPlayerController(
                     currentProgram = program,
                     nextProgram = null,
                     isLiveMode = false,
+                    isVodMode = false,
+                    vodTitle = null,
+                    vodSubtitle = null,
+                    vodContentKey = null,
+                    hasNextVodEpisode = false,
                     phase = IptvPlaybackPhase.CONNECTING,
                     isAtLiveEdge = false,
                     behindLiveMs = (System.currentTimeMillis() - program.startUtcMs).coerceAtLeast(0L),
@@ -334,18 +361,88 @@ class IptvPlayerController(
         }
     }
 
+    fun openVod(
+        accountId: String,
+        contentKey: String,
+        title: String,
+        subtitle: String?,
+        request: ResolvedStreamRequest,
+        startPositionMs: Long = 0L,
+        onNextEpisode: (() -> Unit)? = null,
+    ) {
+        scope.launch {
+            persistVodProgressNow()
+            activeCatchUpProgram = null
+            activeVodAccountId = accountId
+            activeVodContentKey = contentKey
+            activeVodNextEpisode = onNextEpisode
+            lastVodProgressSaveMs = 0L
+            triedHlsFallback = true
+            reconnectAttempts = 0
+            reconnectJob?.cancel()
+
+            _state.update {
+                it.copy(
+                    channel = null,
+                    categoryChannels = emptyList(),
+                    currentProgram = null,
+                    nextProgram = null,
+                    isLiveMode = false,
+                    isVodMode = true,
+                    vodTitle = title,
+                    vodSubtitle = subtitle,
+                    vodContentKey = contentKey,
+                    hasNextVodEpisode = onNextEpisode != null,
+                    phase = IptvPlaybackPhase.CONNECTING,
+                    isAtLiveEdge = false,
+                    behindLiveMs = 0L,
+                    catchUpPositionMs = startPositionMs.coerceAtLeast(0L),
+                    catchUpDurationMs = 0L,
+                    errorMessage = null,
+                )
+            }
+
+            val settings = repository.settingsStore.current()
+            val backBufferMb = backBufferStore.currentBackBufferMb()
+            mountStream(
+                channel = null,
+                req = request,
+                bufferSize = settings.bufferSize,
+                requestedBackBufferMb = backBufferMb,
+                startPositionMs = startPositionMs,
+                streamIdLabel = contentKey,
+            )
+        }
+    }
+
+    fun playNextVodEpisode() {
+        val next = activeVodNextEpisode ?: return
+        next.invoke()
+    }
+
+    fun seekTo(positionMs: Long) {
+        val exo = _player ?: return
+        if (!exo.isCurrentMediaItemSeekable) return
+        val dur = exo.duration.takeIf { it != C.TIME_UNSET && it > 0L }
+        val clamped = if (dur != null) positionMs.coerceIn(0L, dur) else positionMs.coerceAtLeast(0L)
+        exo.seekTo(clamped)
+        _state.update { it.copy(catchUpPositionMs = clamped) }
+    }
+
     private fun mountStream(
-        channel: IptvChannel,
+        channel: IptvChannel?,
         req: ResolvedStreamRequest,
         bufferSize: IptvBufferSize,
         requestedBackBufferMb: Int = lastBackBufferMb,
+        startPositionMs: Long = 0L,
+        streamIdLabel: String? = null,
     ) {
         val p = ensurePlayerForSettings(bufferSize, requestedBackBufferMb)
         // Strictly release the prior stream before opening the next (max_connections hygiene).
         p.stop()
         p.clearMediaItems()
 
-        resetTelemetry(channel, req)
+        resetTelemetry(channel, req, streamIdLabel)
         currentStreamRequest = req
         startedAtMs = System.currentTimeMillis()
 
@@ -371,7 +468,7 @@ class IptvPlayerController(
                 .setExtractorFactory(hlsExtractors)
                 .setAllowChunklessPreparation(true)
                 .createMediaSource(mediaItem)
-        } else {
+        } else if (req.isLive) {
             val extractors = DefaultExtractorsFactory()
                 .setTsExtractorFlags(
                     DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS or
@@ -380,8 +477,13 @@ class IptvPlayerController(
                 .setTsExtractorTimestampSearchBytes(1500 * TsExtractor.TS_PACKET_SIZE)
             ProgressiveMediaSource.Factory(httpFactory, extractors)
                 .createMediaSource(mediaItem)
+        } else {
+            val extractors = DefaultExtractorsFactory()
+                .setConstantBitrateSeekingEnabled(true)
+            DefaultMediaSourceFactory(httpFactory, extractors)
+                .createMediaSource(mediaItem)
         }
-        p.setMediaSource(mediaSource)
+        p.setMediaSource(mediaSource, if (startPositionMs > 0L) startPositionMs else C.TIME_UNSET)
 
         p.playWhenReady = true
         p.prepare()
@@ -457,6 +559,22 @@ class IptvPlayerController(
 
     fun retryNow() {
         val st = _state.value
+        if (st.isVodMode) {
+            val req = currentStreamRequest ?: return
+            val accId = activeVodAccountId ?: return
+            val key = activeVodContentKey ?: return
+            val pos = _player?.currentPosition?.takeIf { it > 0L } ?: st.catchUpPositionMs
+            openVod(
+                accountId = accId,
+                contentKey = key,
+                title = st.vodTitle.orEmpty(),
+                subtitle = st.vodSubtitle,
+                request = req,
+                startPositionMs = pos,
+                onNextEpisode = activeVodNextEpisode,
+            )
+            return
+        }
         val ch = st.channel ?: return
         val catchUp = activeCatchUpProgram
         if (catchUp != null && !st.isLiveMode) {
@@ -510,6 +628,7 @@ class IptvPlayerController(
     }
 
     fun stopAndRelease() {
+        persistVodProgressNow()
         tickerJob?.cancel()
         reconnectJob?.cancel()
         _player?.let {
@@ -522,8 +641,24 @@ class IptvPlayerController(
         _player = null
         currentStreamRequest = null
         activeCatchUpProgram = null
+        activeVodAccountId = null
+        activeVodContentKey = null
+        activeVodNextEpisode = null
         sleepDeadlineMs = null
         _state.update { it.copy(phase = IptvPlaybackPhase.IDLE, isPlaying = false) }
+    }
+
+    private fun persistVodProgressNow() {
+        val accId = activeVodAccountId ?: return
+        val key = activeVodContentKey ?: return
+        val exo = _player ?: return
+        val pos = exo.currentPosition.coerceAtLeast(0L)
+        val dur = exo.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: _state.value.catchUpDurationMs
+        if (dur <= 0L) return
+        lastVodProgressSaveMs = System.currentTimeMillis()
+        scope.launch(Dispatchers.IO) {
+            repository.saveVodProgress(accId, key, pos, dur)
+        }
     }
 
     private fun refreshProgramsForChannel(channel: IptvChannel) {
@@ -543,7 +678,7 @@ class IptvPlayerController(
         }
     }
 
-    private fun resetTelemetry(channel: IptvChannel, req: ResolvedStreamRequest) {
+    private fun resetTelemetry(channel: IptvChannel?, req: ResolvedStreamRequest, streamIdLabel: String? = null) {
         bitrateHistory.clear()
         intervalBytes.set(0L)
         droppedFramesCounter.set(0)
@@ -564,7 +699,7 @@ class IptvPlayerController(
                     protocol = req.protocolLabel,
                     container = req.containerLabel,
                     providerLabel = req.providerLabel,
-                    streamIdLabel = channel.streamId.toString(),
+                    streamIdLabel = streamIdLabel ?: channel?.streamId?.toString() ?: "–",
                     reconnectCount = reconnectCounter,
                 ),
             )
@@ -636,6 +771,11 @@ class IptvPlayerController(
         }
         val fpsBadge = videoFps.takeIf { it > 1f }?.let { "${it.roundToInt()} FPS" }
         val req = currentStreamRequest
+
+        // Persist VOD resume progress every 10 seconds while playing
+        if (_state.value.isVodMode && exo.isPlaying && (now - lastVodProgressSaveMs) >= 10_000L) {
+            persistVodProgressNow()
+        }
 
         _state.update { cur ->
             // Refresh current/next programme boundary if programme rolled over
@@ -749,6 +889,10 @@ class IptvPlayerController(
 
     private fun handlePlaybackError(error: PlaybackException) {
         errorCounter.incrementAndGet()
+        if (_state.value.isVodMode) {
+            scheduleReconnectOrFail(error)
+            return
+        }
         val channel = _state.value.channel ?: return
 
         // Auto-switch Xtream MPEG-TS -> HLS once if TS fails
@@ -787,8 +931,11 @@ class IptvPlayerController(
                 reconnectJob = scope.launch {
                     delay(waitMs)
                     val req = currentStreamRequest ?: return@launch
-                    val ch = _state.value.channel ?: return@launch
-                    mountStream(ch, req, settings.bufferSize)
+                    val ch = _state.value.channel
+                    val resumePos = if (_state.value.isVodMode) _player?.currentPosition?.coerceAtLeast(0L) ?: 0L else 0L
+                    if (ch != null || _state.value.isVodMode) {
+                        mountStream(ch, req, settings.bufferSize, startPositionMs = resumePos, streamIdLabel = activeVodContentKey)
+                    }
                 }
             } else {
                 _state.update {
@@ -827,6 +974,9 @@ class IptvPlayerController(
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
+            if (!isPlaying && _state.value.isVodMode) {
+                persistVodProgressNow()
+            }
             _state.update {
                 it.copy(
                     isPlaying = isPlaying,

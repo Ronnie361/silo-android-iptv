@@ -29,18 +29,31 @@ object M3uParser {
         val referrer: String? = null,
     )
 
+    data class ParsedVodItem(
+        val name: String,
+        val groupName: String,
+        val streamUrl: String,
+        val isSeries: Boolean,
+        val posterUrl: String? = null,
+        val userAgent: String? = null,
+        val referrer: String? = null,
+    )
+
     data class ParseResult(
         val epgUrl: String?,
         val channels: List<ParsedChannel>,
+        val vodItems: List<ParsedVodItem> = emptyList(),
     )
 
     private val attrRegex = Regex("""([a-zA-Z0-9_-]+)\s*=\s*"([^"]*)"""")
 
-    fun parse(content: String): ParseResult = parse(StringReader(content))
+    fun parse(content: String, includeVod: Boolean = false): ParseResult =
+        parse(StringReader(content), includeVod = includeVod)
 
-    fun parse(reader: Reader): ParseResult {
+    fun parse(reader: Reader, includeVod: Boolean = false): ParseResult {
         var headerEpgUrl: String? = null
         val channels = mutableListOf<ParsedChannel>()
+        val vodItems = mutableListOf<ParsedVodItem>()
 
         var pendingName: String? = null
         var pendingAttrs: Map<String, String> = emptyMap()
@@ -98,7 +111,26 @@ object M3uParser {
 
                     else -> {
                         val url = line
-                        if (isValidLiveStreamUrl(url)) {
+                        val isHttp = url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)
+                        if (isHttp && isVodUrl(url)) {
+                            if (includeVod) {
+                                val name = pendingName?.takeIf { it.isNotBlank() } ?: "VOD ${vodItems.size + 1}"
+                                val group = (pendingAttrs["group-title"]?.trim()?.takeIf { it.isNotEmpty() }
+                                    ?: pendingExtGrp
+                                    ?: "VOD")
+                                vodItems.add(
+                                    ParsedVodItem(
+                                        name = name,
+                                        groupName = group,
+                                        streamUrl = url,
+                                        isSeries = url.lowercase().contains("/series/"),
+                                        posterUrl = pendingAttrs["tvg-logo"]?.trim()?.takeIf { it.isNotEmpty() },
+                                        userAgent = pendingUserAgent,
+                                        referrer = pendingReferrer,
+                                    ),
+                                )
+                            }
+                        } else if (isValidLiveStreamUrl(url)) {
                             val name = pendingName?.takeIf { it.isNotBlank() } ?: "Channel $nextAutoNumber"
                             val group = (pendingAttrs["group-title"]?.trim()?.takeIf { it.isNotEmpty() }
                                 ?: pendingExtGrp
@@ -137,7 +169,7 @@ object M3uParser {
             }
         }
 
-        return ParseResult(epgUrl = headerEpgUrl, channels = channels)
+        return ParseResult(epgUrl = headerEpgUrl, channels = channels, vodItems = vodItems)
     }
 
     private fun parseAttributes(line: String): Map<String, String> {
@@ -160,11 +192,20 @@ object M3uParser {
         return -1
     }
 
+    private fun isVodUrl(url: String): Boolean {
+        val lower = url.lowercase().substringBefore('?')
+        return lower.contains("/movie/") ||
+            lower.contains("/series/") ||
+            lower.endsWith(".mp4") ||
+            lower.endsWith(".mkv") ||
+            lower.endsWith(".avi") ||
+            lower.endsWith(".mov")
+    }
+
     private fun isValidLiveStreamUrl(url: String): Boolean {
         val lower = url.lowercase()
         if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
-        // Uphold the Live TV-only contract: never ingest Xtream VOD/Series URLs from mixed M3U lists.
-        if (lower.contains("/movie/") || lower.contains("/series/")) return false
+        if (isVodUrl(url)) return false
         return true
     }
 }

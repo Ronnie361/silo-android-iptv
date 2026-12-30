@@ -42,6 +42,7 @@ data class IptvSettings(
     val lockAdultGroups: Boolean = true,
     val hideLockedChannelsInGuide: Boolean = true,
     val hasParentalPin: Boolean = false,
+    val vodEnabled: Boolean = false,
 ) {
     companion object {
         const val DEFAULT_USER_AGENT = "Silo/1.0"
@@ -79,6 +80,7 @@ class IptvSettingsStore(context: Context) {
         val LOCK_ADULT = booleanPreferencesKey("iptv_lock_adult")
         val HIDE_LOCKED = booleanPreferencesKey("iptv_hide_locked")
         val PARENTAL_PIN_HASH = stringPreferencesKey("iptv_parental_pin_hash")
+        val VOD_ENABLED = booleanPreferencesKey("iptv_vod_enabled")
     }
 
     val settings: Flow<IptvSettings> = dataStore.data.map { p ->
@@ -106,6 +108,7 @@ class IptvSettingsStore(context: Context) {
             lockAdultGroups = p[Keys.LOCK_ADULT] ?: true,
             hideLockedChannelsInGuide = p[Keys.HIDE_LOCKED] ?: true,
             hasParentalPin = !p[Keys.PARENTAL_PIN_HASH].isNullOrBlank(),
+            vodEnabled = p[Keys.VOD_ENABLED] ?: false,
         )
     }
 
@@ -185,6 +188,10 @@ class IptvSettingsStore(context: Context) {
 
     suspend fun setHideLockedChannelsInGuide(enabled: Boolean) {
         dataStore.edit { it[Keys.HIDE_LOCKED] = enabled }
+    }
+
+    suspend fun setVodEnabled(enabled: Boolean) {
+        dataStore.edit { it[Keys.VOD_ENABLED] = enabled }
     }
 
     suspend fun setParentalPin(pin: String?) {

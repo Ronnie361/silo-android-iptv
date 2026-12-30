@@ -61,6 +61,67 @@ object XtreamJsonParser {
         val hasArchive: Boolean,
     )
 
+    data class RawVodStream(
+        val streamId: Int,
+        val name: String,
+        val categoryId: String?,
+        val containerExtension: String,
+        val iconUrl: String?,
+        val rating: String?,
+        val addedEpochMs: Long?,
+        val isAdult: Boolean,
+    )
+
+    data class RawVodDetail(
+        val plot: String?,
+        val genre: String?,
+        val releaseDate: String?,
+        val duration: String?,
+        val durationSecs: Int?,
+        val cast: String?,
+        val director: String?,
+        val backdropUrl: String?,
+        val rating: String?,
+        val containerExtension: String?,
+    )
+
+    data class RawSeries(
+        val seriesId: Int,
+        val name: String,
+        val categoryId: String?,
+        val coverUrl: String?,
+        val backdropUrl: String?,
+        val plot: String?,
+        val genre: String?,
+        val releaseDate: String?,
+        val rating: String?,
+        val lastModifiedMs: Long?,
+        val isAdult: Boolean,
+    )
+
+    data class RawSeriesEpisode(
+        val id: String,
+        val seasonNumber: Int,
+        val episodeNumber: Int,
+        val title: String,
+        val containerExtension: String,
+        val plot: String?,
+        val duration: String?,
+        val durationSecs: Int?,
+        val stillUrl: String?,
+    )
+
+    data class RawSeriesDetail(
+        val plot: String?,
+        val genre: String?,
+        val releaseDate: String?,
+        val cast: String?,
+        val director: String?,
+        val backdropUrl: String?,
+        val rating: String?,
+        val episodesBySeason: Map<Int, List<RawSeriesEpisode>>,
+    )
+
     fun parseAccountInfo(body: String): AccountInfo {
         val root = json.parseToJsonElement(body) as? JsonObject
             ?: throw IllegalArgumentException("Expected JSON object from player_api.php")
@@ -146,6 +207,165 @@ object XtreamJsonParser {
                     ),
                 )
             }
+        }
+    }
+
+    fun parseVodStreams(body: String): List<RawVodStream> {
+        val array = json.parseToJsonElement(body) as? JsonArray ?: return emptyList()
+        return buildList(array.size) {
+            for (el in array) {
+                val obj = el as? JsonObject ?: continue
+                val streamId = obj.lossyInt("stream_id") ?: continue
+                val name = obj.lossyString("name")?.trim().orEmpty()
+                if (name.isEmpty()) continue
+                val ext = obj.lossyString("container_extension")?.trim()?.takeIf { it.isNotEmpty() } ?: "mp4"
+                val addedSec = obj.lossyLong("added")?.takeIf { it > 0L }
+                add(
+                    RawVodStream(
+                        streamId = streamId,
+                        name = name,
+                        categoryId = obj.lossyString("category_id")?.trim()?.takeIf { it.isNotEmpty() },
+                        containerExtension = ext,
+                        iconUrl = obj.lossyString("stream_icon")?.trim()?.takeIf { it.isNotEmpty() },
+                        rating = obj.lossyString("rating")?.trim()?.takeIf { it.isNotEmpty() && it != "0" },
+                        addedEpochMs = addedSec?.times(1000L),
+                        isAdult = (obj.lossyInt("is_adult") ?: 0) == 1,
+                    ),
+                )
+            }
+        }
+    }
+
+    fun parseVodInfo(body: String): RawVodDetail {
+        val root = json.parseToJsonElement(body) as? JsonObject
+            ?: return RawVodDetail(null, null, null, null, null, null, null, null, null, null)
+        val info = root["info"] as? JsonObject
+        val movieData = root["movie_data"] as? JsonObject
+        return RawVodDetail(
+            plot = info?.lossyString("plot")?.trim()?.takeIf { it.isNotEmpty() }
+                ?: info?.lossyString("description")?.trim()?.takeIf { it.isNotEmpty() },
+            genre = info?.lossyString("genre")?.trim()?.takeIf { it.isNotEmpty() },
+            releaseDate = info?.lossyString("releasedate")?.trim()?.takeIf { it.isNotEmpty() }
+                ?: info?.lossyString("release_date")?.trim()?.takeIf { it.isNotEmpty() },
+            duration = info?.lossyString("duration")?.trim()?.takeIf { it.isNotEmpty() },
+            durationSecs = info?.lossyInt("duration_secs")?.takeIf { it > 0 },
+            cast = info?.lossyString("cast")?.trim()?.takeIf { it.isNotEmpty() }
+                ?: info?.lossyString("actors")?.trim()?.takeIf { it.isNotEmpty() },
+            director = info?.lossyString("director")?.trim()?.takeIf { it.isNotEmpty() },
+            backdropUrl = info?.firstBackdropUrl()
+                ?: info?.lossyString("movie_image")?.trim()?.takeIf { it.isNotEmpty() },
+            rating = info?.lossyString("rating")?.trim()?.takeIf { it.isNotEmpty() && it != "0" },
+            containerExtension = movieData?.lossyString("container_extension")?.trim()?.takeIf { it.isNotEmpty() },
+        )
+    }
+
+    fun parseSeriesList(body: String): List<RawSeries> {
+        val array = json.parseToJsonElement(body) as? JsonArray ?: return emptyList()
+        return buildList(array.size) {
+            for (el in array) {
+                val obj = el as? JsonObject ?: continue
+                val seriesId = obj.lossyInt("series_id") ?: continue
+                val name = obj.lossyString("name")?.trim().orEmpty()
+                if (name.isEmpty()) continue
+                val modSec = obj.lossyLong("last_modified")?.takeIf { it > 0L }
+                add(
+                    RawSeries(
+                        seriesId = seriesId,
+                        name = name,
+                        categoryId = obj.lossyString("category_id")?.trim()?.takeIf { it.isNotEmpty() },
+                        coverUrl = obj.lossyString("cover")?.trim()?.takeIf { it.isNotEmpty() },
+                        backdropUrl = obj.firstBackdropUrl(),
+                        plot = obj.lossyString("plot")?.trim()?.takeIf { it.isNotEmpty() },
+                        genre = obj.lossyString("genre")?.trim()?.takeIf { it.isNotEmpty() },
+                        releaseDate = obj.lossyString("releaseDate")?.trim()?.takeIf { it.isNotEmpty() }
+                            ?: obj.lossyString("release_date")?.trim()?.takeIf { it.isNotEmpty() },
+                        rating = obj.lossyString("rating")?.trim()?.takeIf { it.isNotEmpty() && it != "0" },
+                        lastModifiedMs = modSec?.times(1000L),
+                        isAdult = (obj.lossyInt("is_adult") ?: 0) == 1,
+                    ),
+                )
+            }
+        }
+    }
+
+    fun parseSeriesInfo(body: String): RawSeriesDetail {
+        val root = json.parseToJsonElement(body) as? JsonObject
+            ?: return RawSeriesDetail(null, null, null, null, null, null, null, emptyMap())
+        val info = root["info"] as? JsonObject
+        val episodesMap = linkedMapOf<Int, List<RawSeriesEpisode>>()
+        val episodesNode = root["episodes"]
+
+        fun parseEpisodeArray(seasonHint: Int, arr: JsonArray) {
+            val list = buildList {
+                for ((idx, el) in arr.withIndex()) {
+                    val ep = el as? JsonObject ?: continue
+                    val id = ep.lossyString("id")?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+                    val seasonNum = ep.lossyInt("season") ?: seasonHint
+                    val epNum = ep.lossyInt("episode_num") ?: (idx + 1)
+                    val title = ep.lossyString("title")?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: "Episode $epNum"
+                    val ext = ep.lossyString("container_extension")?.trim()?.takeIf { it.isNotEmpty() } ?: "mp4"
+                    val epInfo = ep["info"] as? JsonObject
+                    add(
+                        RawSeriesEpisode(
+                            id = id,
+                            seasonNumber = seasonNum,
+                            episodeNumber = epNum,
+                            title = title,
+                            containerExtension = ext,
+                            plot = epInfo?.lossyString("plot")?.trim()?.takeIf { it.isNotEmpty() },
+                            duration = epInfo?.lossyString("duration")?.trim()?.takeIf { it.isNotEmpty() },
+                            durationSecs = epInfo?.lossyInt("duration_secs")?.takeIf { it > 0 },
+                            stillUrl = epInfo?.lossyString("movie_image")?.trim()?.takeIf { it.isNotEmpty() },
+                        ),
+                    )
+                }
+            }.sortedBy { it.episodeNumber }
+            if (list.isNotEmpty()) {
+                val key = list.first().seasonNumber
+                val merged = (episodesMap[key].orEmpty() + list).distinctBy { it.id }.sortedBy { it.episodeNumber }
+                episodesMap[key] = merged
+            }
+        }
+
+        when (episodesNode) {
+            is JsonObject -> {
+                for ((seasonKey, value) in episodesNode) {
+                    val arr = value as? JsonArray ?: continue
+                    parseEpisodeArray(seasonKey.toIntOrNull() ?: 1, arr)
+                }
+            }
+            is JsonArray -> {
+                // Some panels return episodes as a nested array of season arrays
+                episodesNode.forEachIndexed { idx, el ->
+                    if (el is JsonArray) parseEpisodeArray(idx + 1, el)
+                }
+            }
+            else -> Unit
+        }
+
+        return RawSeriesDetail(
+            plot = info?.lossyString("plot")?.trim()?.takeIf { it.isNotEmpty() },
+            genre = info?.lossyString("genre")?.trim()?.takeIf { it.isNotEmpty() },
+            releaseDate = info?.lossyString("releaseDate")?.trim()?.takeIf { it.isNotEmpty() }
+                ?: info?.lossyString("release_date")?.trim()?.takeIf { it.isNotEmpty() },
+            cast = info?.lossyString("cast")?.trim()?.takeIf { it.isNotEmpty() },
+            director = info?.lossyString("director")?.trim()?.takeIf { it.isNotEmpty() },
+            backdropUrl = info?.firstBackdropUrl()
+                ?: info?.lossyString("cover")?.trim()?.takeIf { it.isNotEmpty() },
+            rating = info?.lossyString("rating")?.trim()?.takeIf { it.isNotEmpty() && it != "0" },
+            episodesBySeason = episodesMap.toSortedMap(),
+        )
+    }
+
+    private fun JsonObject.firstBackdropUrl(): String? {
+        val el = this["backdrop_path"] ?: return null
+        return when (el) {
+            is JsonArray -> el.firstNotNullOfOrNull { item ->
+                (item as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            }
+            is JsonPrimitive -> el.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            else -> null
         }
     }
 

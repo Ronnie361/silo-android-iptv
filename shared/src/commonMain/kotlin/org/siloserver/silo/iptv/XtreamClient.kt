@@ -80,6 +80,60 @@ class XtreamClient(
             XtreamJsonParser.parseEpgListings(body)
         }
 
+    // --- Opt-in IPTV VOD & Series endpoints ---
+
+    suspend fun getVodCategories(
+        accountId: String,
+        credentials: XtreamCredentials,
+    ): XtreamResult<List<XtreamJsonParser.RawCategory>> =
+        executeText(accountId, credentials, XtreamEndpoint.VodCategories) { body ->
+            XtreamJsonParser.parseLiveCategories(body)
+        }
+
+    suspend fun getVodStreams(
+        accountId: String,
+        credentials: XtreamCredentials,
+        categoryId: String? = null,
+    ): XtreamResult<List<XtreamJsonParser.RawVodStream>> =
+        executeText(accountId, credentials, XtreamEndpoint.VodStreams(categoryId)) { body ->
+            XtreamJsonParser.parseVodStreams(body)
+        }
+
+    suspend fun getVodInfo(
+        accountId: String,
+        credentials: XtreamCredentials,
+        vodId: Int,
+    ): XtreamResult<XtreamJsonParser.RawVodDetail> =
+        executeText(accountId, credentials, XtreamEndpoint.VodInfo(vodId)) { body ->
+            XtreamJsonParser.parseVodInfo(body)
+        }
+
+    suspend fun getSeriesCategories(
+        accountId: String,
+        credentials: XtreamCredentials,
+    ): XtreamResult<List<XtreamJsonParser.RawCategory>> =
+        executeText(accountId, credentials, XtreamEndpoint.SeriesCategories) { body ->
+            XtreamJsonParser.parseLiveCategories(body)
+        }
+
+    suspend fun getSeriesList(
+        accountId: String,
+        credentials: XtreamCredentials,
+        categoryId: String? = null,
+    ): XtreamResult<List<XtreamJsonParser.RawSeries>> =
+        executeText(accountId, credentials, XtreamEndpoint.SeriesList(categoryId)) { body ->
+            XtreamJsonParser.parseSeriesList(body)
+        }
+
+    suspend fun getSeriesInfo(
+        accountId: String,
+        credentials: XtreamCredentials,
+        seriesId: Int,
+    ): XtreamResult<XtreamJsonParser.RawSeriesDetail> =
+        executeText(accountId, credentials, XtreamEndpoint.SeriesInfo(seriesId)) { body ->
+            XtreamJsonParser.parseSeriesInfo(body)
+        }
+
     private suspend fun <T> executeText(
         accountId: String,
         credentials: XtreamCredentials,

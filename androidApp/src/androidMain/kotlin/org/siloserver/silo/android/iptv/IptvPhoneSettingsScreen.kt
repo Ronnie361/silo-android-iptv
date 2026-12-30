@@ -61,11 +61,13 @@ import org.siloserver.silo.iptv.store.IptvSettings
 import org.siloserver.silo.iptv.ui.IptvDesignTokens
 import org.siloserver.silo.iptv.viewmodel.IptvGuideUiState
 import org.siloserver.silo.iptv.viewmodel.IptvGuideViewModel
+import org.siloserver.silo.iptv.viewmodel.IptvVodViewModel
 
 @Composable
 fun IptvPhoneSettingsScreen(
     state: IptvGuideUiState,
     viewModel: IptvGuideViewModel,
+    vodViewModel: IptvVodViewModel? = null,
     bottomPadding: Dp,
     onBack: () -> Unit,
 ) {
@@ -204,6 +206,32 @@ fun IptvPhoneSettingsScreen(
                             value = "Restore file",
                             onClick = { showImportBackupDialog = true },
                         )
+                    }
+                }
+
+                item {
+                    PhoneSectionHeader("IPTV VOD (MOVIES & SERIES)")
+                    PhoneSettingsCard {
+                        PhoneToggleItem(
+                            title = "Show IPTV Movies & Series",
+                            checked = state.settings.vodEnabled,
+                            onChange = { enabled ->
+                                scope.launch {
+                                    settingsStore.setVodEnabled(enabled)
+                                    if (enabled) {
+                                        vodViewModel?.refreshVodCatalogNow()
+                                    }
+                                }
+                            },
+                        )
+                        if (state.settings.vodEnabled) {
+                            val vodState = vodViewModel?.uiState?.collectAsState()?.value
+                            PhoneClickItem(
+                                title = "Refresh Movies & Series catalog",
+                                value = if (vodState?.isSyncing == true) "Syncing…" else "Sync now",
+                                onClick = { vodViewModel?.refreshVodCatalogNow() },
+                            )
+                        }
                     }
                 }
 

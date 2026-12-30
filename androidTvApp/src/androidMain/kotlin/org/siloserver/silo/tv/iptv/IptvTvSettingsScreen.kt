@@ -76,6 +76,7 @@ import org.siloserver.silo.iptv.store.IptvSettings
 import org.siloserver.silo.iptv.ui.IptvDesignTokens
 import org.siloserver.silo.iptv.viewmodel.IptvGuideUiState
 import org.siloserver.silo.iptv.viewmodel.IptvGuideViewModel
+import org.siloserver.silo.iptv.viewmodel.IptvVodViewModel
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -99,6 +100,7 @@ private enum class SettingsSection(
 fun IptvTvSettingsScreen(
     state: IptvGuideUiState,
     viewModel: IptvGuideViewModel,
+    vodViewModel: IptvVodViewModel? = null,
     contentTopInset: Dp,
     onBack: () -> Unit,
 ) {
@@ -500,6 +502,28 @@ fun IptvTvSettingsScreen(
                         item {
                             SettingsGroupCaption("FEATURES")
                             SettingsCard {
+                                SettingsToggleRow(
+                                    title = "Show IPTV Movies & Series",
+                                    subtitle = "Adds a Live TV | Movies | Series switcher inside Live TV (Xtream & M3U VOD)",
+                                    checked = state.settings.vodEnabled,
+                                    onToggle = { enabled ->
+                                        scope.launch {
+                                            settingsStore.setVodEnabled(enabled)
+                                            if (enabled) {
+                                                vodViewModel?.refreshVodCatalogNow()
+                                            }
+                                        }
+                                    },
+                                )
+                                if (state.settings.vodEnabled) {
+                                    val vodState = vodViewModel?.uiState?.collectAsState()?.value
+                                    SettingsValueRow(
+                                        title = "Refresh Movies & Series catalog",
+                                        subtitle = "Sync VOD library from your active IPTV provider",
+                                        value = if (vodState?.isSyncing == true) "Syncing…" else "Sync now",
+                                        onClick = { vodViewModel?.refreshVodCatalogNow() },
+                                    )
+                                }
                                 SettingsToggleRow(
                                     title = "Start Over & catch-up",
                                     subtitle = "On channels that support provider archive",

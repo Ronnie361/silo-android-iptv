@@ -40,11 +40,11 @@ data class XtreamCredentials private constructor(
 }
 
 /**
- * Closed set of every request Silo Live TV may ever send to an Xtream Codes
- * provider. Mirrors `silo-apple`'s `XtreamEndpoint` contract:
+ * Closed set of every request Silo IPTV may send to an Xtream Codes provider.
  *
- * **Live TV & Catch-up only** — there is intentionally no variant that can
- * express `get_vod_*`, `get_series*`, `/movie/`, or `/series/`.
+ * - Live TV & Catch-up endpoints are always available.
+ * - VOD (Movies) & Series endpoints are strictly opt-in and only invoked when
+ *   the user explicitly enables "Show IPTV Movies & Series" in Live TV Settings.
  */
 sealed class XtreamEndpoint {
     /** `player_api.php` without action: returns `user_info` and `server_info`. */
@@ -80,6 +80,38 @@ sealed class XtreamEndpoint {
         val format: IptvStreamFormat = IptvStreamFormat.MPEG_TS,
     ) : XtreamEndpoint()
 
+    // --- Opt-in IPTV VOD & Series endpoints ---
+
+    /** `player_api.php?...&action=get_vod_categories` */
+    data object VodCategories : XtreamEndpoint()
+
+    /** `player_api.php?...&action=get_vod_streams[&category_id=...]` */
+    data class VodStreams(val categoryId: String? = null) : XtreamEndpoint()
+
+    /** `player_api.php?...&action=get_vod_info&vod_id=...` */
+    data class VodInfo(val vodId: Int) : XtreamEndpoint()
+
+    /** `player_api.php?...&action=get_series_categories` */
+    data object SeriesCategories : XtreamEndpoint()
+
+    /** `player_api.php?...&action=get_series[&category_id=...]` */
+    data class SeriesList(val categoryId: String? = null) : XtreamEndpoint()
+
+    /** `player_api.php?...&action=get_series_info&series_id=...` */
+    data class SeriesInfo(val seriesId: Int) : XtreamEndpoint()
+
+    /** VOD movie playback URL (`/movie/{user}/{pass}/{streamId}.{ext}`). */
+    data class VodStream(
+        val streamId: Int,
+        val containerExtension: String = "mp4",
+    ) : XtreamEndpoint()
+
+    /** Series episode playback URL (`/series/{user}/{pass}/{episodeId}.{ext}`). */
+    data class SeriesEpisodeStream(
+        val episodeId: String,
+        val containerExtension: String = "mp4",
+    ) : XtreamEndpoint()
+
     /** Safe endpoint label for logs and the 24h request counter (never contains credentials). */
     val logName: String
         get() = when (this) {
@@ -91,10 +123,28 @@ sealed class XtreamEndpoint {
             Xmltv -> "xmltv.php"
             is LiveStream -> "live.${format.extension}"
             is Timeshift -> "timeshift.${format.extension}"
+            VodCategories -> "get_vod_categories"
+            is VodStreams -> if (categoryId == null) "get_vod_streams" else "get_vod_streams(category)"
+            is VodInfo -> "get_vod_info"
+            SeriesCategories -> "get_series_categories"
+            is SeriesList -> if (categoryId == null) "get_series" else "get_series(category)"
+            is SeriesInfo -> "get_series_info"
+            is VodStream -> "movie.${sanitizeExt(containerExtension)}"
+            is SeriesEpisodeStream -> "series.${sanitizeExt(containerExtension)}"
         }
 
     val isStream: Boolean
-        get() = this is LiveStream || this is Timeshift
+        get() = this is LiveStream || this is Timeshift || this is VodStream || this is SeriesEpisodeStream
+
+    val isVodOrSeries: Boolean
+        get() = this is VodCategories ||
+            this is VodStreams ||
+            this is VodInfo ||
+            this is SeriesCategories ||
+            this is SeriesList ||
+            this is SeriesInfo ||
+            this is VodStream ||
+            this is SeriesEpisodeStream
 
     fun buildUrl(credentials: XtreamCredentials): String {
         val base = credentials.serverOrigin
@@ -127,6 +177,28 @@ sealed class XtreamEndpoint {
                 val stamp = formatTimeshiftStamp(startUtcMs, serverTimeZoneId)
                 "$base/timeshift/$pUser/$pPass/$dur/$stamp/$streamId.${format.extension}"
             }
+            VodCategories -> "$base/player_api.php?username=$qUser&password=$qPass&action=get_vod_categories"
+            is VodStreams -> buildString {
+                append("$base/player_api.php?username=$qUser&password=$qPass&action=get_vod_streams")
+                if (!categoryId.isNullOrBlank()) {
+                    append("&category_id=").append(encodeQuery(categoryId))
+                }
+            }
+            is VodInfo ->
+                "$base/player_api.php?username=$qUser&password=$qPass&action=get_vod_info&vod_id=$vodId"
+            SeriesCategories -> "$base/player_api.php?username=$qUser&password=$qPass&action=get_series_categories"
+            is SeriesList -> buildString {
+                append("$base/player_api.php?username=$qUser&password=$qPass&action=get_series")
+                if (!categoryId.isNullOrBlank()) {
+                    append("&category_id=").append(encodeQuery(categoryId))
+                }
+            }
+            is SeriesInfo ->
+                "$base/player_api.php?username=$qUser&password=$qPass&action=get_series_info&series_id=$seriesId"
+            is VodStream ->
+                "$base/movie/$pUser/$pPass/$streamId.${sanitizeExt(containerExtension)}"
+            is SeriesEpisodeStream ->
+                "$base/series/$pUser/$pPass/${encodePathSegment(episodeId.trim())}.${sanitizeExt(containerExtension)}"
         }
     }
 
@@ -136,7 +208,18 @@ sealed class XtreamEndpoint {
             "get_live_streams",
             "get_short_epg",
             "get_simple_data_table",
+            "get_vod_categories",
+            "get_vod_streams",
+            "get_vod_info",
+            "get_series_categories",
+            "get_series",
+            "get_series_info",
         )
+
+        private fun sanitizeExt(raw: String?): String {
+            val clean = raw?.trim()?.trimStart('.')?.lowercase().orEmpty()
+            return if (clean.matches(Regex("[a-z0-9]{2,6}"))) clean else "mp4"
+        }
 
         fun formatTimeshiftStamp(startUtcMs: Long, serverTimeZoneId: String?): String {
             val tz = serverTimeZoneId
