@@ -16,6 +16,12 @@ on:
     branches:
       - iptv
   workflow_dispatch:
+    inputs:
+      release_version:
+        description: "Optional version to publish as an official GitHub Release (e.g. 1.0 -> tag v1.0). Leave empty for rolling iptv-latest only."
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -125,10 +131,14 @@ jobs:
           SILO_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.SILO_RELEASE_KEYSTORE_PASSWORD }}
           IPTV_CLOUD_SYNC_URL: ${{ secrets.IPTV_CLOUD_SYNC_URL }}
           IPTV_CLOUD_SYNC_APP_KEY: ${{ secrets.IPTV_CLOUD_SYNC_APP_KEY }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
         run: |
+          VERSION_NAME="${RELEASE_VERSION#v}"
+          VERSION_NAME="${VERSION_NAME:-1.0-dev}"
           ./gradlew \
             -Dorg.gradle.jvmargs="-Xmx6g -Dfile.encoding=UTF-8" \
             -PallowDebugReleaseSigning=true \
+            -PsiloVersionName="${VERSION_NAME}" \
             -PsiloVersionCode="${{ github.run_number }}" \
             -PsiloBuildNumber="$(( ${{ github.run_number }} % 999 + 1 ))" \
             :androidApp:assembleRelease \
@@ -190,10 +200,14 @@ jobs:
           SILO_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.SILO_RELEASE_KEYSTORE_PASSWORD }}
           IPTV_CLOUD_SYNC_URL: ${{ secrets.IPTV_CLOUD_SYNC_URL }}
           IPTV_CLOUD_SYNC_APP_KEY: ${{ secrets.IPTV_CLOUD_SYNC_APP_KEY }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
         run: |
+          VERSION_NAME="${RELEASE_VERSION#v}"
+          VERSION_NAME="${VERSION_NAME:-1.0-dev}"
           ./gradlew \
             -Dorg.gradle.jvmargs="-Xmx6g -Dfile.encoding=UTF-8" \
             -PallowDebugReleaseSigning=true \
+            -PsiloVersionName="${VERSION_NAME}" \
             -PsiloVersionCode="${{ github.run_number }}" \
             -PsiloBuildNumber="$(( ${{ github.run_number }} % 999 + 1 ))" \
             :androidTvApp:assembleRelease \
@@ -215,7 +229,7 @@ jobs:
           retention-days: 1
 
   publish:
-    name: Publish Rolling Release (iptv-latest)
+    name: Publish Release APKs
     needs: [test, build-phone, build-tv]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -233,14 +247,14 @@ jobs:
           name: iptv-tv-apks
           path: dist-apks
 
-      - name: Publish rolling GitHub pre-release (iptv-latest)
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           COMMIT_SHA: ${{ github.sha }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
           HAS_KEYSTORE: ${{ secrets.SILO_RELEASE_KEYSTORE_B64 != '' && secrets.SILO_RELEASE_KEYSTORE_PASSWORD != '' }}
         run: |
           ls -lh dist-apks/
-          TAG="iptv-latest"
           SHORT_SHA="${COMMIT_SHA:0:9}"
           if [ "${HAS_KEYSTORE}" = "true" ]; then
             SIGNING_NOTE="Signed with your **persistent release key** (updates in place without uninstalling)."
@@ -248,7 +262,9 @@ jobs:
             SIGNING_NOTE="Signed with an ephemeral debug key (add \`SILO_RELEASE_KEYSTORE_B64\` & \`SILO_RELEASE_KEYSTORE_PASSWORD\` repo secrets for in-place updates)."
           fi
 
-          NOTES=$(cat <<EOF
+          # 1) Always update the rolling iptv-latest pre-release
+          LATEST_TAG="iptv-latest"
+          LATEST_NOTES=$(cat <<EOF
           Latest **minified Release (R8 + Baseline Profile)** IPTV build from branch \`iptv\` (\`${SHORT_SHA}\`, build #${GITHUB_RUN_NUMBER}).
           ${SIGNING_NOTE}
 
@@ -261,19 +277,64 @@ jobs:
           EOF
           )
 
-          if gh release view "${TAG}" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" dist-apks/*.apk --clobber -R "${GITHUB_REPOSITORY}"
-            gh release edit "${TAG}" \
+          if gh release view "${LATEST_TAG}" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${LATEST_TAG}" dist-apks/*.apk --clobber -R "${GITHUB_REPOSITORY}"
+            gh release edit "${LATEST_TAG}" \
               -R "${GITHUB_REPOSITORY}" \
               --title "Silo Android IPTV (Latest)" \
-              --notes "${NOTES}" \
+              --notes "${LATEST_NOTES}" \
               --target "${COMMIT_SHA}" \
               --prerelease
           else
-            gh release create "${TAG}" dist-apks/*.apk \
+            gh release create "${LATEST_TAG}" dist-apks/*.apk \
               -R "${GITHUB_REPOSITORY}" \
               --title "Silo Android IPTV (Latest)" \
-              --notes "${NOTES}" \
+              --notes "${LATEST_NOTES}" \
               --target "${COMMIT_SHA}" \
               --prerelease
+          fi
+
+          # 2) If release_version was supplied, also publish an official versioned GitHub Release (e.g. v1.0)
+          CLEAN_VER="${RELEASE_VERSION#v}"
+          if [ -n "${CLEAN_VER}" ]; then
+            VER_TAG="v${CLEAN_VER}"
+            VER_NOTES=$(cat <<EOF
+          ## Silo Android IPTV v${CLEAN_VER}
+
+          Official **minified Release (R8 + Baseline Profile)** build for Android Phone, Tablet, and Android TV (\`${SHORT_SHA}\`, build #${GITHUB_RUN_NUMBER}).
+          ${SIGNING_NOTE}
+
+          ### Highlights
+          - **Live TV (Xtream Codes & M3U/XMLTV):** Full-screen player, EPG now/next guide, favorites, group dropdown & group search, and D-pad-optimized Android TV navigation.
+          - **Opt-in IPTV VOD (Movies & Series):** Streaming low-memory Xtream VOD catalog sync (handles 100k+ titles cleanly) with resume progress and Next Episode on Phone & TV.
+          - **Zero-Setup Cloud Sync:** Automatic AES-256-GCM encrypted IPTV credential & favorite sync across all devices signed into your Silo account via Cloudflare Worker + KV, plus local encrypted backup and Phone-to-TV Wi-Fi sync.
+          - **Smooth ExoPlayer Playback:** Configurable back-buffer up to 512 MB for seamless instant rewinds, plus volume/brightness gestures.
+          - **Local Crash Diagnostics:** Export crash logs and diagnostic archives directly to your device (or to your phone over Wi-Fi QR from Android TV).
+
+          ### Downloads
+          - **Phone / Tablet (64-bit, recommended):** \`silo-android-iptv-phone-arm64.apk\`
+          - **Phone / Tablet (all ABIs):** \`silo-android-iptv-phone-universal.apk\`
+          - **Android TV (64-bit, recommended):** \`silo-android-iptv-tv-arm64.apk\`
+          - **Android TV (32-bit set-top boxes, smallest):** \`silo-android-iptv-tv-armeabi-v7a.apk\`
+          - **Android TV (all ABIs):** \`silo-android-iptv-tv-universal.apk\`
+          EOF
+          )
+
+            if gh release view "${VER_TAG}" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+              gh release upload "${VER_TAG}" dist-apks/*.apk --clobber -R "${GITHUB_REPOSITORY}"
+              gh release edit "${VER_TAG}" \
+                -R "${GITHUB_REPOSITORY}" \
+                --title "Silo Android IPTV v${CLEAN_VER}" \
+                --notes "${VER_NOTES}" \
+                --target "${COMMIT_SHA}" \
+                --prerelease=false \
+                --latest
+            else
+              gh release create "${VER_TAG}" dist-apks/*.apk \
+                -R "${GITHUB_REPOSITORY}" \
+                --title "Silo Android IPTV v${CLEAN_VER}" \
+                --notes "${VER_NOTES}" \
+                --target "${COMMIT_SHA}" \
+                --latest
+            fi
           fi
