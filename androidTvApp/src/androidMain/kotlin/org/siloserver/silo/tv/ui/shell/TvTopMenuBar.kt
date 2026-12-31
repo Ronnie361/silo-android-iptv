@@ -130,7 +130,6 @@ object TvTopMenuLayout {
 private sealed class TvTopMenuFocus {
     data object Home : TvTopMenuFocus()
     data class Tab(val type: TvLibraryTabType) : TvTopMenuFocus()
-    data object Iptv : TvTopMenuFocus() // IPTV-HOOK: Live TV focus target
     data object ForYou : TvTopMenuFocus()
     data object Calendar : TvTopMenuFocus()
     data object Search : TvTopMenuFocus()
@@ -206,7 +205,6 @@ fun TvTopMenuBar(
     modifier: Modifier = Modifier,
 ) {
     val homeFocusRequester = remember { FocusRequester() }
-    val iptvFocusRequester = remember { FocusRequester() } // IPTV-HOOK: Live TV focus requester
     val calendarFocusRequester = remember { FocusRequester() }
     val forYouFocusRequester = remember { FocusRequester() }
     val searchFocusRequester = remember { FocusRequester() }
@@ -250,7 +248,6 @@ fun TvTopMenuBar(
         TvRootDestination.Home -> TvTopMenuFocus.Home
         TvRootDestination.ForYou -> TvTopMenuFocus.ForYou
         TvRootDestination.Calendar -> TvTopMenuFocus.Calendar
-        TvRootDestination.Iptv -> TvTopMenuFocus.Iptv // IPTV-HOOK: Live TV focus mapping
         is TvRootDestination.LibraryType -> TvTopMenuFocus.Tab(root.type)
     }
 
@@ -264,7 +261,6 @@ fun TvTopMenuBar(
         is TvTopMenuFocus.Tab -> tabFocusRequesters[focus.type] ?: homeFocusRequester
         TvTopMenuFocus.ForYou -> forYouFocusRequester
         TvTopMenuFocus.Calendar -> calendarFocusRequester
-        TvTopMenuFocus.Iptv -> iptvFocusRequester // IPTV-HOOK: Live TV requester mapping
         TvTopMenuFocus.Search -> searchFocusRequester
         TvTopMenuFocus.Profile -> profileFocusRequester
     }
@@ -281,7 +277,6 @@ fun TvTopMenuBar(
         TvRootDestination.Calendar -> calendarFocusRequester
         is TvRootDestination.LibraryType -> tabFocusRequesters[root.type] ?: homeFocusRequester
         TvRootDestination.ForYou -> forYouFocusRequester
-        TvRootDestination.Iptv -> iptvFocusRequester // IPTV-HOOK: Live TV selected requester
         null -> if (isSearchActive) searchFocusRequester else homeFocusRequester
     }
 
@@ -601,23 +596,6 @@ fun TvTopMenuBar(
                         )
                     }
 
-                    TvRootDestination.Iptv -> TvTopMenuTab( // IPTV-HOOK: Live TV top menu tab
-                        label = "Live TV",
-                        isSelected = selectedRoot == TvRootDestination.Iptv,
-                        isFocused = focusedButton == TvTopMenuFocus.Iptv,
-                        canFocus = canFocusButton(TvTopMenuFocus.Iptv),
-                        focusRequester = iptvFocusRequester,
-                        showLiveDot = true,
-                        onFocusChanged = { hasFocus ->
-                            focusedButton = if (hasFocus) {
-                                TvTopMenuFocus.Iptv
-                            } else {
-                                focusedButton.takeUnless { it == TvTopMenuFocus.Iptv }
-                            }
-                        },
-                        onClick = { onSelectRoot(TvRootDestination.Iptv) },
-                    )
-
                     TvRootDestination.ForYou -> TvTopMenuTab(
                         label = stringResource(CommonR.string.topBar_forYou),
                         isSelected = selectedRoot == TvRootDestination.ForYou,
@@ -742,7 +720,6 @@ private fun TvTopMenuTab(
     onFocusChanged: (Boolean) -> Unit,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    showLiveDot: Boolean = false, // IPTV-HOOK: optional red live dot indicator
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val isInteractionFocused by interactionSource.collectIsFocusedAsState()
@@ -798,28 +775,15 @@ private fun TvTopMenuTab(
                 .fillMaxHeight(),
             contentAlignment = Alignment.Center,
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                if (showLiveDot) { // IPTV-HOOK: red live indicator dot
-                    Box(
-                        modifier = Modifier
-                            .size(5.dp)
-                            .clip(CircleShape)
-                            .background(org.siloserver.silo.iptv.ui.IptvDesignTokens.LiveRed),
-                    )
-                }
-                Text(
-                    text = label,
-                    style = navRailLabel,
-                    fontSize = TvSkyline.tabLabelSize,
-                    fontWeight = if (isSelected || isFocused) FontWeight.SemiBold else FontWeight.Medium,
-                    color = textColor,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
+            Text(
+                text = label,
+                style = navRailLabel,
+                fontSize = TvSkyline.tabLabelSize,
+                fontWeight = if (isSelected || isFocused) FontWeight.SemiBold else FontWeight.Medium,
+                color = textColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }

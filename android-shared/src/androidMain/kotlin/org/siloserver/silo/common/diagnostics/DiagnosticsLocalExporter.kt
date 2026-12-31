@@ -1,4 +1,4 @@
-package org.siloserver.silo.iptv
+package org.siloserver.silo.common.diagnostics
 
 import android.content.ContentValues
 import android.content.Context
@@ -7,9 +7,6 @@ import android.os.Environment
 import android.provider.MediaStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import org.siloserver.silo.common.diagnostics.DiagnosticsBundleBuilder
-import org.siloserver.silo.common.diagnostics.DiagnosticsRedactionTokenProvider
-import org.siloserver.silo.common.diagnostics.PendingReportStore
 import java.io.File
 
 data class ExportedDiagnosticReport(
@@ -23,8 +20,7 @@ data class ExportedDiagnosticReport(
 
 /**
  * Local export helper for Silo's redacted crash & diagnostic bundles so users
- * can download/inspect logs locally (or transfer from Android TV via Wi-Fi QR)
- * instead of only uploading them to a Silo server.
+ * can download/inspect logs locally instead of only uploading them to a Silo server.
  *
  * Always runs through Silo's [DiagnosticsBundleBuilder] and
  * [DiagnosticsRedactionTokenProvider] first so tokens and secrets stay redacted.

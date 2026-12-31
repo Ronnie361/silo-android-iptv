@@ -14,6 +14,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
@@ -179,15 +180,6 @@ fun TvMediaRow(
      */
     keyEpisodesBySeries: Boolean = false,
 ) {
-    val diagnosticsKeySnapshot = remember(items) {
-        DiagnosticsListSnapshot.fromKeys(items.map { it.contentId })
-    }
-    LaunchedEffect(diagnosticsKeySnapshot) {
-        DiagnosticsKeyAnomalyLogger.snapshot(
-            DiagnosticsKeyCollection.TV_MEDIA_ROW,
-            diagnosticsKeySnapshot,
-        )
-    }
     if (items.isEmpty()) return
     val rowState = rememberLazyListState()
     val spoilerPrefs = LocalEpisodeSpoilerPrefs.current
@@ -223,6 +215,18 @@ fun TvMediaRow(
             )
         }
     }
+    if (rowItems.size < items.size) {
+        val diagnosticsKeySnapshot = remember(items) {
+            DiagnosticsListSnapshot.fromKeys(items.map { it.contentId })
+        }
+        LaunchedEffect(diagnosticsKeySnapshot) {
+            DiagnosticsKeyAnomalyLogger.snapshot(
+                DiagnosticsKeyCollection.TV_MEDIA_ROW,
+                diagnosticsKeySnapshot,
+            )
+        }
+    }
+    val resolvedPosterWidth = posterWidth ?: tvCardWidth()
     // The caller counts positions in the list it handed us; we render a
     // deduplicated one, which can be shorter. Translate through contentId so a
     // duplicate earlier in the row cannot shift the restored card.
@@ -378,12 +382,14 @@ fun TvMediaRow(
                 // so report the new item here, or the feed would take the old
                 // one as removed and pull focus back as if it had been lost.
                 val focusedAs = remember { mutableStateOf<String?>(null) }
-                val reportFocus = {
-                    onItemFocused?.invoke(item)
-                    onItemFocusedAtIndex?.invoke(
-                        item,
-                        rawIndexByContentId[item.contentId] ?: index,
-                    )
+                val reportFocus = remember(item, index, onItemFocused, onItemFocusedAtIndex, rawIndexByContentId) {
+                    {
+                        onItemFocused?.invoke(item)
+                        onItemFocusedAtIndex?.invoke(
+                            item,
+                            rawIndexByContentId[item.contentId] ?: index,
+                        )
+                    }
                 }
                 SideEffect {
                     val focusedContentId = focusedAs.value
@@ -408,6 +414,19 @@ fun TvMediaRow(
                 // serve as a stable fallback target for focusRestorer and for
                 // imperative requestFocus() calls from parent screens.
                 val itemFocusRequester = firstItemFocusRequester.takeIf { index == 0 }
+                val hasFocusCallback = onItemFocused != null || onItemFocusedAtIndex != null
+                val currentReportFocus = rememberUpdatedState(reportFocus)
+                val currentContentId = rememberUpdatedState(item.contentId)
+                val focusChangedModifier = remember(hasFocusCallback, focusedAs) {
+                    if (hasFocusCallback) {
+                        Modifier.onFocusChanged { st ->
+                            focusedAs.value = if (st.isFocused) currentContentId.value else null
+                            if (st.isFocused) currentReportFocus.value()
+                        }
+                    } else {
+                        Modifier
+                    }
+                }
                 val appliedCardModifier = itemCardModifier.then(
                     if (index == 0) firstItemCardModifier else Modifier,
                 ).then(
@@ -419,16 +438,7 @@ fun TvMediaRow(
                         Modifier
                     },
                 )
-                .then(
-                    if (onItemFocused != null || onItemFocusedAtIndex != null) {
-                        Modifier.onFocusChanged { st ->
-                            focusedAs.value = if (st.isFocused) item.contentId else null
-                            if (st.isFocused) reportFocus()
-                        }
-                    } else {
-                        Modifier
-                    },
-                )
+                .then(focusChangedModifier)
                 // Memoised per item: the producer builds a fresh action bundle
                 // (four fresh lambdas) on every call, and TvMediaCardActions is
                 // a data class comparing those lambdas by identity — so without
@@ -444,9 +454,11 @@ fun TvMediaRow(
                 // leaving the item equal (Codex).
                 val itemActions = remember(item, cardActions) { cardActions(item) }
                 val itemLongClick = remember(item, longClickAction) { longClickAction(item) }
-                val openItem = {
-                    DetailSeeds.offer(item)
-                    onItemClick(item.contentId)
+                val openItem = remember(item, onItemClick) {
+                    {
+                        DetailSeeds.offer(item)
+                        onItemClick(item.contentId)
+                    }
                 }
                 when (cardLayout) {
                     TvRowCardLayout.ReferenceShelf -> TvReferenceShelfCard(
@@ -507,7 +519,7 @@ fun TvMediaRow(
                             userState = item.userState,
                             progress = rowItem.progress,
                             mediaType = item.type,
-                            width = posterWidth ?: tvCardWidth(),
+                            width = resolvedPosterWidth,
                             onClick = openItem,
                             focusRequester = itemFocusRequester,
                             cardModifier = appliedCardModifier,
@@ -538,7 +550,7 @@ fun TvMediaRow(
                         cardLayout = cardLayout,
                         // Square like the row's cards when they are (audiobooks).
                         artworkAspectRatio = tvArtworkAspectRatioForMediaType(rowItems.lastOrNull()?.item?.type),
-                        posterWidth = posterWidth ?: tvCardWidth(),
+                        posterWidth = resolvedPosterWidth,
                         onClick = onExploreAllClick,
                         cardModifier = itemCardModifier
                             .then(slotFocusModifier(index, isRestoreFocusTarget))

@@ -128,14 +128,16 @@ fun TvMediaCard(
             modifier.width(width)
         },
     ) {
-        TvMediaCardContextMenu(
-            expanded = menuExpanded,
-            onDismiss = { menuExpanded = false },
-            actions = actions,
-            isPlayed = userState?.played == true,
-            isFavorite = userState?.isFavorite == true,
-            isInWatchlist = userState?.inWatchlist == true,
-        )
+        if (menuExpanded) {
+            TvMediaCardContextMenu(
+                expanded = true,
+                onDismiss = { menuExpanded = false },
+                actions = actions,
+                isPlayed = userState?.played == true,
+                isFavorite = userState?.isFavorite == true,
+                isInWatchlist = userState?.inWatchlist == true,
+            )
+        }
 
         Box {
             if (sleeves != null) {
@@ -173,6 +175,7 @@ fun TvMediaCard(
                         // too: two episodes of one series share a title.
                         contentDescription = caption?.let { "$title, $it" } ?: title,
                         contentScale = ContentScale.Crop,
+                        decodeSizePx = TvMediaCardDecodeSizePx,
                         modifier = Modifier.fillMaxSize(),
                         defaultArtwork = DefaultArtworkKind.forItemType(mediaType),
                     )
@@ -310,3 +313,4 @@ internal fun TvCardOverlays(
 
 /** Hoisted so every card shares one instance instead of allocating a shape per composition. */
 private val TvMediaCardShape = RoundedCornerShape(8.dp)
+private const val TvMediaCardDecodeSizePx = 300

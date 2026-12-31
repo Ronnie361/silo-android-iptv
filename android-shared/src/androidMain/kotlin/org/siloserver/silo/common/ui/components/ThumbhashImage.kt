@@ -200,7 +200,7 @@ fun ThumbhashImage(
             .build()
     }
 
-    if (deferPresentationWhile == null) {
+    if (deferPresentationWhile == null || crossfadeMillis <= 0) {
         if (failedArtwork != null) {
             DefaultArtwork(failedArtwork, modifier = modifier, contentDescription = contentDescription)
             return

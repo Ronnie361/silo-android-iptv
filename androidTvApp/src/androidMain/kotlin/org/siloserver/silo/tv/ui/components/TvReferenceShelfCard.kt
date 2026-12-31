@@ -65,7 +65,7 @@ fun TvReferenceShelfCard(
     contentKey: Any? = null,
     onLongClick: (() -> Unit)? = null,
 ) {
-    val shape = RoundedCornerShape(12.dp)
+    val shape = TvReferenceShelfCardShape
     val focus = siloCardDefaults(shape = shape, focusedScale = 1f)
 
     var menuExpanded by remember(contentKey) { mutableStateOf(false) }
@@ -93,6 +93,7 @@ fun TvReferenceShelfCard(
                     thumbhash = imageThumbhash,
                     contentDescription = title,
                     contentScale = ContentScale.Crop,
+                    decodeSizePx = TvReferenceShelfDecodeSizePx,
                     modifier = Modifier.fillMaxSize(),
                     defaultArtwork = DefaultArtworkKind.forItemType(mediaType),
                 )
@@ -100,14 +101,7 @@ fun TvReferenceShelfCard(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            0f to Color.Transparent,
-                            0.55f to Color.Transparent,
-                            0.83f to Color.Black.copy(alpha = 0.52f),
-                            1f to Color.Black.copy(alpha = 0.86f),
-                        ),
-                    ),
+                    .background(TvReferenceShelfScrimBrush),
             )
 
             Box(
@@ -171,13 +165,24 @@ fun TvReferenceShelfCard(
             }
         }
 
-        TvMediaCardContextMenu(
-            expanded = menuExpanded,
-            onDismiss = { menuExpanded = false },
-            actions = actions,
-            isPlayed = userState?.played == true,
-            isFavorite = userState?.isFavorite == true,
-            isInWatchlist = userState?.inWatchlist == true,
-        )
+        if (menuExpanded) {
+            TvMediaCardContextMenu(
+                expanded = true,
+                onDismiss = { menuExpanded = false },
+                actions = actions,
+                isPlayed = userState?.played == true,
+                isFavorite = userState?.isFavorite == true,
+                isInWatchlist = userState?.inWatchlist == true,
+            )
+        }
     }
 }
+
+private val TvReferenceShelfCardShape = RoundedCornerShape(12.dp)
+private val TvReferenceShelfScrimBrush = Brush.verticalGradient(
+    0f to Color.Transparent,
+    0.55f to Color.Transparent,
+    0.83f to Color.Black.copy(alpha = 0.52f),
+    1f to Color.Black.copy(alpha = 0.86f),
+)
+private const val TvReferenceShelfDecodeSizePx = 420

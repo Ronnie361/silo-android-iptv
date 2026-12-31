@@ -2909,9 +2909,6 @@ fun AppNavigation(
         composable(Route.Calendar.route) {
             MainScreen(navController, Tab.Calendar)
         }
-        composable(Route.LiveTv.route) { // IPTV-HOOK: Live TV tab destination
-            MainScreen(navController, Tab.LiveTv)
-        }
         composable(Route.History.route) {
             HistoryScreen(
                 onBackClick = { navController.popBackStack() },
@@ -2984,7 +2981,6 @@ fun AppNavigation(
             Route.Recommendations.route,
             Route.Downloads.route,
             Route.Calendar.route,
-            Route.LiveTv.route, // IPTV-HOOK: Live TV tab route
             Route.SiloCastRemote.route,
             Route.Player.ROUTE,
         )
@@ -3009,7 +3005,6 @@ fun AppNavigation(
                 Route.Recommendations.route,
                 Route.Downloads.route,
                 Route.Calendar.route,
-                Route.LiveTv.route, // IPTV-HOOK: Live TV tab route
             )
             // Profile-wide video intervals; the mini bar's 30s/30s on older servers.
             val castSeekIntervals = rememberVideoSeekIntervals(GOOGLE_CAST_LEGACY_SEEK_INTERVALS)

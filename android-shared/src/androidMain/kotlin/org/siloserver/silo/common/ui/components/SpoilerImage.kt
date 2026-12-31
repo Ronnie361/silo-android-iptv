@@ -35,7 +35,7 @@ fun SpoilerImage(
     modifier: Modifier = Modifier,
     contentScale: ContentScale = ContentScale.Crop,
     decodeSizePx: Int? = null,
-    crossfadeMillis: Int = 300,
+    crossfadeMillis: Int = 0,
     onSuccess: (() -> Unit)? = null,
     onError: (() -> Unit)? = null,
     colorFilter: ColorFilter? = null,

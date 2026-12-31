@@ -30,15 +30,6 @@ android {
         // FFmpeg renderers are not even instantiated, so any FFmpeg-related
         // bug can't manifest regardless of classpath presence.
         buildConfigField("boolean", "FFMPEG_AUDIO_ENABLED", "true")
-        // IPTV-HOOK: optional baked-in Cloudflare Worker / self-hosted cloud sync URL & app key
-        val iptvSyncUrl = (project.findProperty("iptvCloudSyncUrl") as? String
-            ?: System.getenv("IPTV_CLOUD_SYNC_URL")
-            ?: "").trim().replace("\\", "\\\\").replace("\"", "\\\"")
-        val iptvSyncAppKey = (project.findProperty("iptvCloudSyncAppKey") as? String
-            ?: System.getenv("IPTV_CLOUD_SYNC_APP_KEY")
-            ?: "").trim().replace("\\", "\\\\").replace("\"", "\\\"")
-        buildConfigField("String", "IPTV_CLOUD_SYNC_DEFAULT_URL", "\"$iptvSyncUrl\"")
-        buildConfigField("String", "IPTV_CLOUD_SYNC_APP_KEY", "\"$iptvSyncAppKey\"")
     }
     buildFeatures {
         compose = true

@@ -1,13 +1,13 @@
-name: IPTV Android TV Lite 32-bit APK (Minified)
+name: Silo Android TV Lite 32-bit APK (Minified)
 
 # Builds a fast, dedicated 32-bit (`armeabi-v7a` only) R8-minified,
-# Baseline-Profile-optimized Android TV Lite release APK on every push to
-# `iptv-tv-lite` (or manual dispatch) and publishes it to the rolling
-# `tv-lite-latest` GitHub pre-release (never replacing the main Latest release).
+# Baseline-Profile-optimized Silo Android TV Lite (Silo-only, no IPTV) release APK
+# on every push to `iptv-tv-lite` (or manual dispatch) and publishes it to the
+# rolling `tv-lite-latest` GitHub pre-release (never replacing the main Latest release).
 #
 # Signing:
 #   Uses the exact same permanent signing key secrets as `iptv-release.yml`
-#   so the Lite APK upgrades in place over `v1.0` / `v1.0.1` with zero uninstall:
+#   so the Lite APK upgrades in place over previous installs with zero uninstall:
 #     - SILO_RELEASE_KEYSTORE_B64       (base64 of ~/.config/silo-iptv/silo-iptv-release.jks)
 #     - SILO_RELEASE_KEYSTORE_PASSWORD  (contents of ~/.config/silo-iptv/keystore_password)
 #   If those secrets are absent, falls back to -PallowDebugReleaseSigning=true.
@@ -33,7 +33,7 @@ concurrency:
 
 jobs:
   test:
-    name: IPTV & Player Unit Tests
+    name: Player & Load-Control Unit Tests
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -61,18 +61,16 @@ jobs:
           restore-keys: |
             robolectric-${{ runner.os }}-
 
-      - name: Run IPTV & load-control unit tests
+      - name: Run player & load-control unit tests
         shell: bash
         run: |
           set -o pipefail
-          LOG_FILE="${RUNNER_TEMP}/iptv-tests.log"
+          LOG_FILE="${RUNNER_TEMP}/tv-lite-tests.log"
           DELAYS=(30 60 90)
           for attempt in 1 2 3 4; do
             if ./gradlew \
               -Dorg.gradle.jvmargs="-Xmx4g -Dfile.encoding=UTF-8" \
-              :shared:testDebugUnitTest --tests "org.siloserver.silo.iptv.*" \
               :android-shared:testDebugUnitTest \
-                --tests "org.siloserver.silo.iptv.*" \
                 --tests "org.siloserver.silo.common.player.SiloLoadControlTest" \
                 --tests "org.siloserver.silo.common.player.PlaybackBufferPolicyTest" \
               --max-workers=2 2>&1 | tee "${LOG_FILE}"; then
@@ -130,8 +128,6 @@ jobs:
       - name: Assemble minified Android TV Lite 32-bit release APK
         env:
           SILO_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.SILO_RELEASE_KEYSTORE_PASSWORD }}
-          IPTV_CLOUD_SYNC_URL: ${{ secrets.IPTV_CLOUD_SYNC_URL }}
-          IPTV_CLOUD_SYNC_APP_KEY: ${{ secrets.IPTV_CLOUD_SYNC_APP_KEY }}
           RELEASE_VERSION: ${{ inputs.release_version }}
         run: |
           CLEAN_VER="${RELEASE_VERSION#v}"
@@ -158,13 +154,13 @@ jobs:
         run: |
           mkdir -p dist-tv-lite
           cp androidTvApp/build/outputs/apk/release/androidTvApp-armeabi-v7a-release.apk \
-            dist-tv-lite/silo-android-iptv-tv-lite-32bit-armeabi-v7a.apk
+            dist-tv-lite/silo-tv-lite-32bit-armeabi-v7a.apk
           ls -lh dist-tv-lite/
 
       - name: Upload Android TV Lite 32-bit APK
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: iptv-tv-lite-apk
+          name: silo-tv-lite-apk
           path: dist-tv-lite/*.apk
           retention-days: 1
 
@@ -178,7 +174,7 @@ jobs:
       - name: Download Android TV Lite 32-bit APK
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: iptv-tv-lite-apk
+          name: silo-tv-lite-apk
           path: dist-tv-lite
 
       - name: Publish GitHub Release
@@ -191,7 +187,7 @@ jobs:
           ls -lh dist-tv-lite/
           SHORT_SHA="${COMMIT_SHA:0:9}"
           if [ "${HAS_KEYSTORE}" = "true" ]; then
-            SIGNING_NOTE="Signed with your **persistent release key** (upgrades in place over \`v1.0\` / \`v1.0.1\` without uninstalling)."
+            SIGNING_NOTE="Signed with your **persistent release key** (upgrades in place over previous installs without uninstalling)."
           else
             SIGNING_NOTE="Signed with an ephemeral debug key (add \`SILO_RELEASE_KEYSTORE_B64\` & \`SILO_RELEASE_KEYSTORE_PASSWORD\` repo secrets for in-place updates)."
           fi
@@ -199,13 +195,13 @@ jobs:
           # 1) Always update the rolling tv-lite-latest pre-release (never Latest)
           LATEST_TAG="tv-lite-latest"
           LATEST_NOTES=$(cat <<EOF
-          Latest **32-bit Lite (\`armeabi-v7a\`) minified Release (R8 + Baseline Profile)** Android TV build from branch \`iptv-tv-lite\` (\`${SHORT_SHA}\`, build #${GITHUB_RUN_NUMBER}).
+          Latest **Silo Android TV Lite (32-bit, Silo-only, no IPTV)** minified Release (R8 + Baseline Profile) build from branch \`iptv-tv-lite\` (\`${SHORT_SHA}\`, build #${GITHUB_RUN_NUMBER}).
           ${SIGNING_NOTE}
 
-          Tuned specifically for low-RAM 32-bit ARMv7a Android TV boxes (stripped shaders/blurs/shadows/animations, smaller bitmap & player memory footprint, full Silo + IPTV + Cloud Sync feature parity).
+          Tuned specifically for low-RAM 32-bit ARMv7a Android TV boxes (pure Silo client with all IPTV/Live TV code removed, stripped shaders/blurs/shadows/animations, smaller bitmap & player memory footprint, configurable ExoPlayer rewind back-buffer).
 
           ### Download
-          - **Android TV Lite (32-bit \`armeabi-v7a\`):** \`silo-android-iptv-tv-lite-32bit-armeabi-v7a.apk\`
+          - **Silo Android TV Lite (32-bit \`armeabi-v7a\`):** \`silo-tv-lite-32bit-armeabi-v7a.apk\`
           EOF
           )
 
@@ -239,16 +235,17 @@ jobs:
             VER_NOTES=$(cat <<EOF
           ## Silo Android TV Lite 32-bit v${CLEAN_VER}
 
-          Dedicated **32-bit Lite (\`armeabi-v7a\`) minified Release (R8 + Baseline Profile)** build for low-RAM Android TV boxes (\`${SHORT_SHA}\`, build #${GITHUB_RUN_NUMBER}).
+          Dedicated **Silo Android TV Lite (32-bit, Silo-only, no IPTV)** minified Release (R8 + Baseline Profile) build for low-RAM Android TV boxes (\`${SHORT_SHA}\`, build #${GITHUB_RUN_NUMBER}).
           ${SIGNING_NOTE}
 
           ### About This 32-bit Lite Build
+          - **Pure Silo Android TV (No IPTV):** All Live TV / IPTV UI, DI, Room database, and sync code removed for minimum APK size and RAM usage.
           - **Single-ABI 32-bit (\`armeabi-v7a\`) APK:** Smaller download and install footprint tailored for 32-bit Android TV set-top boxes and sticks.
-          - **Lightweight GPU & Memory Profile:** Strips heavy shaders, Gaussian blurs, drop shadows, and transition animations while keeping crisp D-pad focus highlights and full Silo + IPTV functionality.
-          - **In-Place Upgrade Compatible:** Shares \`org.siloserver.silo\` application ID and persistent signing key with main Silo Android IPTV releases so your login, IPTV sources, and Cloud Sync carry over seamlessly.
+          - **Lightweight GPU & Memory Profile:** Strips heavy shaders, Gaussian blurs, drop shadows, and transition animations while keeping crisp D-pad focus highlights and configurable ExoPlayer rewind back-buffer.
+          - **In-Place Upgrade Compatible:** Shares \`org.siloserver.silo\` application ID and persistent signing key so your Silo server login and settings carry over seamlessly.
 
           ### Download
-          - **Android TV Lite (32-bit \`armeabi-v7a\`):** \`silo-android-iptv-tv-lite-32bit-armeabi-v7a.apk\`
+          - **Silo Android TV Lite (32-bit \`armeabi-v7a\`):** \`silo-tv-lite-32bit-armeabi-v7a.apk\`
           EOF
           )
 

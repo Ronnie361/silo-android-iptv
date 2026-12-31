@@ -11,8 +11,8 @@ import org.koin.compose.koinInject
 import org.siloserver.silo.common.diagnostics.DiagnosticsBundleBuilder
 import org.siloserver.silo.common.diagnostics.DiagnosticsRedactionTokenProvider
 import org.siloserver.silo.common.diagnostics.PendingReportStore
-import org.siloserver.silo.iptv.DiagnosticsLocalExporter
-import org.siloserver.silo.iptv.ExportedDiagnosticReport
+import org.siloserver.silo.common.diagnostics.DiagnosticsLocalExporter
+import org.siloserver.silo.common.diagnostics.ExportedDiagnosticReport
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues

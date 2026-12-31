@@ -98,14 +98,16 @@ fun TvEpisodeCard(
     Column(
         modifier = modifier.width(width),
     ) {
-        TvMediaCardContextMenu(
-            expanded = menuExpanded,
-            onDismiss = { menuExpanded = false },
-            actions = actions,
-            isPlayed = userState?.played == true,
-            isFavorite = userState?.isFavorite == true,
-            isInWatchlist = userState?.inWatchlist == true,
-        )
+        if (menuExpanded) {
+            TvMediaCardContextMenu(
+                expanded = true,
+                onDismiss = { menuExpanded = false },
+                actions = actions,
+                isPlayed = userState?.played == true,
+                isFavorite = userState?.isFavorite == true,
+                isInWatchlist = userState?.inWatchlist == true,
+            )
+        }
 
         Card(
             onClick = onClick,
@@ -127,6 +129,7 @@ fun TvEpisodeCard(
                     hidden = hideStill,
                     contentDescription = title,
                     contentScale = ContentScale.Crop,
+                    decodeSizePx = TvEpisodeCardDecodeSizePx,
                     modifier = Modifier.fillMaxSize(),
                     defaultArtwork = DefaultArtworkKind.forItemType(mediaType),
                 )
@@ -134,13 +137,7 @@ fun TvEpisodeCard(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(
-                            Brush.verticalGradient(
-                                0f to Color.Transparent,
-                                0.5f to Color.Transparent,
-                                1f to Color(0x99000000),
-                            ),
-                        ),
+                        .background(TvEpisodeCardScrimBrush),
                 )
 
                 TvCardOverlays(
@@ -210,3 +207,9 @@ fun tvEpisodeCardWidth(): Dp = TvEpisodeCardWidth.cardScaled()
 
 /** Hoisted so every card shares one instance instead of allocating a shape per composition. */
 private val TvEpisodeCardShape = RoundedCornerShape(8.dp)
+private val TvEpisodeCardScrimBrush = Brush.verticalGradient(
+    0f to Color.Transparent,
+    0.5f to Color.Transparent,
+    1f to Color(0x99000000),
+)
+private const val TvEpisodeCardDecodeSizePx = 420

@@ -374,14 +374,8 @@ fun MainScreen(
         visibleMobileTabs(
             capabilities = mediaCapabilities,
             showDownloads = hasAnyDownload,
-        ).let { base -> // IPTV-HOOK: insert Live TV tab between Libraries and For You
-            val idx = base.indexOf(Tab.ForYou)
-            if (idx >= 0) base.toMutableList().apply { add(idx, Tab.LiveTv) } else base + Tab.LiveTv
-        }
+        )
     }
-
-    var iptvFullScreenPlayer by remember { mutableStateOf(false) } // IPTV-HOOK: hide bottom bar during live playback
-    LaunchedEffect(currentTab) { if (currentTab != Tab.LiveTv) iptvFullScreenPlayer = false } // IPTV-HOOK
 
     // For You and Downloads scroll beneath the same floating header.
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
@@ -540,7 +534,6 @@ fun MainScreen(
     }
     Scaffold(
         bottomBar = {
-            if (!(currentTab == Tab.LiveTv && iptvFullScreenPlayer)) { // IPTV-HOOK: hide bottom nav during live player
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 // Include the retry button in the measured bottom bar so it
                 // cannot cover a tab's first row or block the last item.
@@ -572,7 +565,6 @@ fun MainScreen(
                     tabs = visibleTabs,
                     accessory = bottomNavAccessory,
                 )
-            }
             }
         },
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -686,11 +678,6 @@ fun MainScreen(
                             onWatchPartyClick = watchPartyMenuAction,
                             onSettingsClick = { navController.navigate(Route.Settings.route) },
                             onSignOutClick = ::signOutFromProfileMenu,
-                        )
-                    }
-                    Tab.LiveTv -> { // IPTV-HOOK: Live TV tab surface
-                        org.siloserver.silo.android.iptv.IptvPhoneRootScreen(
-                            onFullScreenPlayerChanged = { full -> iptvFullScreenPlayer = full },
                         )
                     }
                     Tab.ForYou -> CompositionLocalProvider(LocalTabHeaderScrim provides headerScrim) {
