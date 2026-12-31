@@ -43,7 +43,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -677,7 +676,6 @@ private fun TvProfileTile(
                     ).joinToString(", ")
                 }
                 .graphicsLayer { scaleX = scale; scaleY = scale }
-                .shadow(if (focused) 18.dp else 0.dp, CircleShape, clip = false)
                 .focusRing(focused),
         ) {
             MarqueeProfileAvatar(

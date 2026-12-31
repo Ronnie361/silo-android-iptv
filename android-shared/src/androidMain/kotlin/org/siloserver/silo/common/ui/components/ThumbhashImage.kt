@@ -1,7 +1,5 @@
 package org.siloserver.silo.common.ui.components
 
-import android.util.Base64
-import android.util.LruCache
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
@@ -18,7 +16,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -31,7 +28,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.painter.BitmapPainter
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
@@ -46,10 +42,8 @@ import coil3.decode.DataSource
 import coil3.network.HttpException
 import coil3.request.ImageRequest
 import coil3.request.crossfade
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.withContext
 import org.siloserver.silo.common.images.ArtworkRetryPolicy
 import kotlin.time.Duration
 
@@ -89,30 +83,17 @@ fun DeferImagePresentationWhileScrolling(
 }
 
 /**
- * Process-wide cache of decoded ThumbHash placeholders, keyed by base64 hash.
- * Decoded placeholders are tiny (≤32×32 ARGB) but the decode is a per-pixel
- * cosine pass; caching keeps fast scrolling (and scroll-back) off that path.
- * Thread-safe ([LruCache] is internally synchronized).
- */
-private val ThumbhashPainterCache = LruCache<String, BitmapPainter>(256)
-
-private fun decodeThumbhashPainter(hash: String): BitmapPainter? =
-    runCatching { ThumbHash.toImageBitmap(Base64.decode(hash, Base64.DEFAULT)) }
-        .getOrNull()
-        ?.let { BitmapPainter(it) }
-
-/**
- * Async image with an instant ThumbHash blur-up placeholder.
+ * Async image with a lightweight flat placeholder and automatic retry.
  *
- * Decodes [thumbhash] (a tiny base64-encoded ThumbHash) into a small bitmap and
- * shows it immediately, crossfading to the full network image as it loads — so
- * posters/backdrops blur up instead of popping in from a flat color. The
- * ThumbHash stays up when the image fails to load, and a failure that can pass
- * is tried again while the image is on screen ([ArtworkRetryPolicy]). Falls
- * back to a neutral placeholder when no thumbhash is supplied or decoding fails.
+ * Keeps the [thumbhash] parameter for source compatibility while skipping
+ * per-card ThumbHash CPU cosine-transform decoding and defaulting to instant
+ * image presentation (`crossfadeMillis = 0`) for low-RAM 32-bit Android TV
+ * devices. A failure that can pass is tried again while the image is on screen
+ * ([ArtworkRetryPolicy]), falling back to [DefaultArtwork] or a flat neutral
+ * placeholder when missing or unrecoverable.
  *
  * @param url The remote image URL to load.
- * @param thumbhash Base64-encoded ThumbHash for the instant blurred preview.
+ * @param thumbhash Retained for caller compatibility; ignored on TV Lite to avoid per-card CPU decode overhead.
  * @param contentDescription Accessibility description for the image.
  * @param modifier Compose modifier.
  * @param contentScale How the image content should be scaled.
@@ -120,8 +101,7 @@ private fun decodeThumbhashPainter(hash: String): BitmapPainter? =
  * @param decodeSizePx Optional max decode size (px). Caps bitmap memory where
  *   full resolution would be wasted — e.g. a heavily-blurred full-screen
  *   backdrop. Null lets Coil size to the layout bounds.
- * @param crossfadeMillis Duration of the ThumbHash-to-image fade. Surfaces
- *   with a coordinated transition can supply their shared timing token.
+ * @param crossfadeMillis Duration of the fade-in; defaults to 0 (instant).
  * @param onSuccess Optional signal that the full image has decoded. Useful for
  *   keeping a semantic fallback visible until transparent artwork is ready.
  * @param cacheKey Overrides the memory/disk cache key, which otherwise defaults
@@ -133,14 +113,13 @@ private fun decodeThumbhashPainter(hash: String): BitmapPainter? =
  *   the first failure of a URL, not again for each retry.
  * @param onMissing Also called when the server reports HTTP 404 or 410.
  * @param defaultArtwork For posters, covers and stills: when the image is
- *   missing or fails to load and there is no ThumbHash, show [DefaultArtwork]
- *   with this kind's mark instead of the flat placeholder. Null keeps the
- *   flat placeholder.
+ *   missing or fails to load, show [DefaultArtwork] with this kind's mark
+ *   instead of the flat placeholder. Null keeps the flat placeholder.
  */
 @Composable
 fun ThumbhashImage(
     url: String?,
-    thumbhash: String?,
+    @Suppress("UNUSED_PARAMETER") thumbhash: String?,
     contentDescription: String?,
     modifier: Modifier = Modifier,
     contentScale: ContentScale = ContentScale.Crop,
@@ -148,7 +127,7 @@ fun ThumbhashImage(
     alignment: Alignment = Alignment.Center,
     transparent: Boolean = false,
     decodeSizePx: Int? = null,
-    crossfadeMillis: Int = 300,
+    crossfadeMillis: Int = 0,
     onSuccess: (() -> Unit)? = null,
     cacheKey: String? = null,
     onError: (() -> Unit)? = null,
@@ -158,7 +137,7 @@ fun ThumbhashImage(
     /**
      * When [url] changes, keeps drawing the image the previous URL loaded,
      * while it is still in the memory cache, until the new one is ready,
-     * instead of dropping back to the ThumbHash. A detail hero uses it to
+     * instead of dropping back to the placeholder. A detail hero uses it to
      * keep the opening card's artwork while the full-size image loads.
      */
     holdPreviousImage: Boolean = false,
@@ -176,28 +155,9 @@ fun ThumbhashImage(
     }
     val rememberLoaded = { if (holdPreviousImage) loadedKey = requestKey }
 
-    // Cached placeholders resolve synchronously (instant on scroll-back); a cold
-    // hash decodes off the composition thread and blurs up a frame later, so the
-    // per-cell cosine decode never blocks scrolling.
-    val cachedPlaceholder = remember(thumbhash) {
-        thumbhash?.takeIf { it.isNotBlank() }?.let { ThumbhashPainterCache.get(it) }
-    }
-    // Set when a nonblank ThumbHash fails to decode, so the image can fall back
-    // to the default artwork rather than wait on a placeholder that never comes.
-    var thumbhashUnusable by remember(thumbhash) { mutableStateOf(false) }
-    // Plain `val` (not `by`) so the null-checked `placeholder` smart-casts below.
-    val thumbhashPlaceholder = produceState(initialValue = cachedPlaceholder, thumbhash, cachedPlaceholder) {
-        if (cachedPlaceholder != null) return@produceState
-        val hash = thumbhash?.takeIf { it.isNotBlank() } ?: run {
-            value = null
-            return@produceState
-        }
-        val decoded = withContext(Dispatchers.Default) { decodeThumbhashPainter(hash) }
-        if (decoded != null) ThumbhashPainterCache.put(hash, decoded) else thumbhashUnusable = true
-        value = decoded
-    }.value
-    val placeholder = heldImage ?: thumbhashPlaceholder
-    val hasUsableThumbhash = !thumbhash.isNullOrBlank() && !thumbhashUnusable
+    // Skip per-card ThumbHash CPU cosine-transform decoding on low-RAM devices;
+    // fall back directly to heldImage, DefaultArtwork, or flat placeholder fill.
+    val placeholder = heldImage
 
     if (url.isNullOrBlank()) {
         when {
@@ -207,9 +167,7 @@ fun ThumbhashImage(
                 contentScale = contentScale,
                 modifier = modifier,
             )
-            // Waits on a ThumbHash still decoding, so it doesn't flash the
-            // default artwork first.
-            defaultArtwork != null && !hasUsableThumbhash ->
+            defaultArtwork != null ->
                 DefaultArtwork(defaultArtwork, modifier = modifier, contentDescription = contentDescription)
             !transparent -> Box(modifier = modifier.background(DefaultPlaceholderColor))
         }
@@ -217,9 +175,7 @@ fun ThumbhashImage(
     }
 
     val retry = rememberArtworkRetry(url)
-    // A failed load keeps the ThumbHash; only without one does a poster fall
-    // back to the default artwork, once no retry is on its way.
-    val failedArtwork = defaultArtwork?.takeIf { retry.failed && !hasUsableThumbhash }
+    val failedArtwork = defaultArtwork?.takeIf { retry.failed }
     val reportError: (AsyncImagePainter.State.Error) -> Unit = { error ->
         val isFirstFailure = retry.onFailure(error.result.throwable)
         when ((error.result.throwable as? HttpException)?.response?.code) {

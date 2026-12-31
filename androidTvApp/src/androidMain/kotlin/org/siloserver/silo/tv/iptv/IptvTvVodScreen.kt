@@ -75,6 +75,8 @@ import androidx.tv.material3.Icon
 import androidx.tv.material3.Text
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
+import coil3.request.allowRgb565
+import coil3.request.crossfade
 import coil3.size.Size
 import org.siloserver.silo.iptv.IptvVodEpisode
 import org.siloserver.silo.iptv.IptvVodKind
@@ -196,7 +198,7 @@ fun IptvTvVodScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(IptvDesignTokens.BackgroundBrush),
+            .background(IptvDesignTokens.BgBottom),
     ) {
         Column(
             modifier = Modifier
@@ -512,6 +514,8 @@ private fun TvVodPosterCard(
                         ImageRequest.Builder(context)
                             .data(posterUrl)
                             .size(Size(240, 360))
+                            .allowRgb565(true)
+                            .crossfade(false)
                             .build()
                     },
                     contentDescription = title,
@@ -612,7 +616,14 @@ private fun TvVodMovieDetailOverlay(
             ) {
                 details.movie.posterUrl?.let { url ->
                     AsyncImage(
-                        model = ImageRequest.Builder(context).data(url).size(Size(320, 480)).build(),
+                        model = remember(url) {
+                            ImageRequest.Builder(context)
+                                .data(url)
+                                .size(Size(320, 480))
+                                .allowRgb565(true)
+                                .crossfade(false)
+                                .build()
+                        },
                         contentDescription = details.movie.name,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize(),

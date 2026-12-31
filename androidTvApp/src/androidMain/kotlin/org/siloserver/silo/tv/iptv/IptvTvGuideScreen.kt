@@ -1,11 +1,6 @@
 package org.siloserver.silo.tv.iptv
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -93,6 +88,7 @@ import androidx.tv.material3.Icon
 import androidx.tv.material3.Text
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
+import coil3.request.allowRgb565
 import coil3.request.crossfade
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -173,11 +169,7 @@ fun IptvTvGuideScreen(
 
     val isSidebarMode = mode == IptvGuideMode.SIDEBAR
     val shiftPx = with(density) { (IptvDesignTokens.Tv.SidebarWidth + 14.dp).toPx() }
-    val epgTranslationX by animateFloatAsState(
-        targetValue = if (isSidebarMode) shiftPx else 0f,
-        animationSpec = IptvDesignTokens.easeTween(220),
-        label = "epgTranslationX",
-    )
+    val epgTranslationX = if (isSidebarMode) shiftPx else 0f
 
     suspend fun requestFocusWithFrames(requester: FocusRequester, attempts: Int = 6): Boolean {
         repeat(attempts) {
@@ -236,7 +228,7 @@ fun IptvTvGuideScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(IptvDesignTokens.BackgroundBrush),
+            .background(IptvDesignTokens.BgBottom),
     ) {
         Column(
             modifier = Modifier
@@ -313,7 +305,7 @@ fun IptvTvGuideScreen(
                             scope.launch {
                                 val mins = ((nowFlow.value - state.windowStartMs) / 60_000f).coerceAtLeast(0f)
                                 val px = with(density) { ((mins - 25f).coerceAtLeast(0f) * IptvDesignTokens.Tv.DpPerMinute).dp.toPx() }
-                                horizontalScroll.animateScrollTo(px.toInt())
+                                horizontalScroll.scrollTo(px.toInt())
                             }
                         },
                         onShiftDay = onShiftDay,
@@ -348,43 +340,42 @@ fun IptvTvGuideScreen(
                     )
                 }
 
-                // Sliding Categories Sidebar (left)
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = isSidebarMode,
-                    enter = slideInHorizontally(IptvDesignTokens.easeTween(220)) { -it } + fadeIn(IptvDesignTokens.easeTween(180)),
-                    exit = slideOutHorizontally(IptvDesignTokens.easeTween(200)) { -it } + fadeOut(IptvDesignTokens.easeTween(160)),
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(start = IptvDesignTokens.Tv.PageMargin)
-                        .width(IptvDesignTokens.Tv.SidebarWidth)
-                        .fillMaxHeight(),
-                ) {
-                    IptvCategoriesSidebar(
-                        categories = filteredCategories,
-                        totalCategoryCount = state.sidebarCategories.size,
-                        selectedCategoryId = state.selectedCategoryId,
-                        selectedIndex = selectedCategoryIndex,
-                        activeFilterQuery = groupFilterQuery,
-                        listState = sidebarListState,
-                        selectedFocusRequester = sidebarSelectedFocusRequester,
-                        onOpenGroupSearch = { showGroupSearchDialog = true },
-                        onClearGroupFilter = { groupFilterQuery = "" },
-                        onPreviewCategory = { cat ->
-                            if (!cat.isLocked) onPreviewCategory(cat.id)
-                        },
-                        onSelectCategory = { cat ->
-                            if (cat.isLocked) {
-                                pendingPinCategory = cat
-                            } else {
-                                onSelectCategory(cat.id)
-                            }
-                        },
-                        onEnterGrid = {
-                            onSetMode(IptvGuideMode.GRID)
-                            focusTransitionNonce++
-                        },
-                        onOpenSettings = onOpenSettings,
-                    )
+                // Categories Sidebar (left) — instant toggle for 32-bit TV responsiveness
+                if (isSidebarMode) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(start = IptvDesignTokens.Tv.PageMargin)
+                            .width(IptvDesignTokens.Tv.SidebarWidth)
+                            .fillMaxHeight(),
+                    ) {
+                        IptvCategoriesSidebar(
+                            categories = filteredCategories,
+                            totalCategoryCount = state.sidebarCategories.size,
+                            selectedCategoryId = state.selectedCategoryId,
+                            selectedIndex = selectedCategoryIndex,
+                            activeFilterQuery = groupFilterQuery,
+                            listState = sidebarListState,
+                            selectedFocusRequester = sidebarSelectedFocusRequester,
+                            onOpenGroupSearch = { showGroupSearchDialog = true },
+                            onClearGroupFilter = { groupFilterQuery = "" },
+                            onPreviewCategory = { cat ->
+                                if (!cat.isLocked) onPreviewCategory(cat.id)
+                            },
+                            onSelectCategory = { cat ->
+                                if (cat.isLocked) {
+                                    pendingPinCategory = cat
+                                } else {
+                                    onSelectCategory(cat.id)
+                                }
+                            },
+                            onEnterGrid = {
+                                onSetMode(IptvGuideMode.GRID)
+                                focusTransitionNonce++
+                            },
+                            onOpenSettings = onOpenSettings,
+                        )
+                    }
                 }
             }
         }
@@ -704,7 +695,8 @@ private fun IptvGuideHeroSection(
                 val logoReq = remember(channel?.logoUrl) {
                     ImageRequest.Builder(context)
                         .data(channel?.logoUrl)
-                        .size(192, 192)
+                        .size(128, 128)
+                        .allowRgb565(true)
                         .crossfade(false)
                         .build()
                 }

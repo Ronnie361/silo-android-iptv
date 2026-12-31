@@ -27,7 +27,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -63,7 +62,6 @@ internal object TvDialogDefaults {
 
 /** The card every TV dialog and content modal is drawn on. */
 internal fun Modifier.tvDialogSurface(shape: Shape = TvDialogDefaults.Shape): Modifier = this
-    .shadow(elevation = 30.dp, shape = shape, ambientColor = Color.Black, spotColor = Color.Black)
     .clip(shape)
     .background(TvPlayerChrome.Card)
     .border(1.dp, TvPlayerChrome.PanelStroke, shape)
@@ -213,13 +211,6 @@ fun TvDialogButton(
     Box(
         modifier = modifier
             .height(44.dp)
-            .then(
-                if (isFocused) {
-                    Modifier.shadow(elevation = 12.dp, shape = shape, ambientColor = Color.Black, spotColor = Color.Black)
-                } else {
-                    Modifier
-                },
-            )
             .clip(shape)
             .background(fill)
             .clickable(

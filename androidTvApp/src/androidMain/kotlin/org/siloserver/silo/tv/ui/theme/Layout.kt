@@ -1,8 +1,8 @@
 package org.siloserver.silo.tv.ui.theme
 
 import androidx.compose.animation.core.AnimationSpec
-import androidx.compose.animation.core.EaseInOut
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.gestures.BringIntoViewSpec
@@ -35,23 +35,16 @@ fun tvPageStartPadding(
 ): Dp = expandedGap
 
 /**
- * `BringIntoViewSpec` tuned for 10-ft D-pad navigation. Compose's default
- * spec uses an under-damped spring that settles quickly. On TV that reads
- * as a snap, especially between tall row items where the travel distance
- * is large. tvOS paces its detail focus scrolls with
- * `easeInOut(duration: 0.45)` (`TVDetailFocusScroll.swift`) — the symmetric
- * ease-in matters more than the duration: `FastOutSlowIn` launches at full
- * velocity on frame one and reads as a snap on long hero→rail jumps, while
- * ease-in-out accelerates gently from rest. Slightly longer than Apple's
- * 450ms since this spec also covers the longest travel distances. The
- * scroll distance keeps a modest viewport gutter around focused content so
- * TV rows do not settle half clipped against the screen edge.
+ * `BringIntoViewSpec` tuned for snappy 10-ft D-pad navigation on low-powered
+ * Android TV hardware. The scroll distance keeps a modest viewport gutter
+ * around focused content so TV rows do not settle half clipped against the
+ * screen edge.
  */
 @OptIn(ExperimentalFoundationApi::class)
 val TvSmoothBringIntoViewSpec: BringIntoViewSpec = object : BringIntoViewSpec {
     override val scrollAnimationSpec: AnimationSpec<Float> = tween(
-        durationMillis = 620,
-        easing = EaseInOut,
+        durationMillis = 120,
+        easing = FastOutSlowInEasing,
     )
 
     override fun calculateScrollDistance(
@@ -120,7 +113,7 @@ fun rememberTvGridBringIntoViewSpec(
  *
  * The focused card is PINNED: its leading edge slides to the row's start
  * padding — the tvOS / Netflix rail model — so every Right or Left is one
- * uniform card-sized glide and the focused card always sits in the same place
+ * uniform card-sized step and the focused card always sits in the same place
  * on screen. Row ends still clamp naturally.
  *
  * Two pieces, deliberately split:
@@ -128,31 +121,15 @@ fun rememberTvGridBringIntoViewSpec(
  * - [Modifier.tvRailPinOnFocus] performs the pin as a ONE-SHOT clamped
  *   `animateScrollBy` when a card gains focus (mirroring the detail page's
  *   section anchors). It is the ONLY horizontal scroll a focus change
- *   triggers, and it starts on the focus frame itself, so the highlight and
- *   the glide begin together and read as one motion.
+ *   triggers, and it starts on the focus frame itself.
  * - [TvRailScrollBehavior] tells the LazyRow's automatic bring-into-view to
  *   stay out of it horizontally (distance 0 — the request is satisfied at
- *   once, nothing loops). Before this, the auto request started a "minimal
- *   reveal" animation on the focus frame and the pin cancelled and restarted
- *   it a frame later from zero velocity: the highlight visibly landed on the
- *   right, paused, then the row re-launched leftward — the "jumpy" rail.
- *   Vertical requests keep bubbling to the enclosing column's own spec.
+ *   once, nothing loops).
  *
- * The pin must NOT be expressed as the BringIntoViewSpec's scroll distance:
- * Compose keeps re-launching the bring-into-view animation on every layout
- * pass while the spec still reports a non-zero distance, and a pinned position
- * is unreachable whenever the row is clamped at either end — so during any
- * concurrent animation (a vertical row scroll re-lays the rail out each frame)
- * it spun a new scroll job per frame. Measured on the Shield as p90 121ms and
- * near-frozen vertical navigation.
- *
- * Shared 100 ms card steps, tuned on the Shield. Horizontal repeats wait
- * for the current step to settle so focus never outruns the visible cards.
+ * Uses [snap] so rail stepping finishes immediately with zero multi-frame
+ * scroll interpolation on low-powered TV hardware.
  */
-val TvRailScrollSpec: AnimationSpec<Float> = tween(
-    durationMillis = 100,
-    easing = FastOutSlowInEasing,
-)
+val TvRailScrollSpec: AnimationSpec<Float> = snap()
 
 @OptIn(ExperimentalFoundationApi::class)
 private val TvRailBringIntoViewSpec: BringIntoViewSpec = object : BringIntoViewSpec {

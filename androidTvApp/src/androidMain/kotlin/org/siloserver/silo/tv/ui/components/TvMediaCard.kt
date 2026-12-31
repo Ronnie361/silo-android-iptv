@@ -1,10 +1,5 @@
 package org.siloserver.silo.tv.ui.components
 
-import androidx.compose.animation.core.CubicBezierEasing
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
-import androidx.compose.foundation.interaction.collectIsPressedAsState
-import androidx.compose.ui.graphics.graphicsLayer
 import org.siloserver.silo.common.i18n.displayUppercase
 import org.siloserver.silo.common.ui.components.BoxSetSleeveColors
 import org.siloserver.silo.common.ui.components.boxSetSleeves
@@ -144,30 +139,9 @@ fun TvMediaCard(
 
         Box {
             if (sleeves != null) {
-                // The card scales inside its own layer, out of reach of anything
-                // passed in, so the sleeves sit on a layer behind it that scales
-                // the same way (tv-material SurfaceScaleTokens) and grows with it.
-                val isPressed by interactionSource.collectIsPressedAsState()
-                val targetScale = if (isFocused && !isPressed) cardFocus.focusedScale else 1f
-                val sleeveScale by animateFloatAsState(
-                    targetValue = targetScale,
-                    animationSpec = tween(
-                        durationMillis = when {
-                            isPressed -> 120
-                            isFocused -> 300
-                            else -> 500
-                        },
-                        easing = SleeveScaleEasing,
-                    ),
-                    label = "box-set-sleeves",
-                )
                 Box(
                     Modifier
                         .matchParentSize()
-                        .graphicsLayer {
-                            scaleX = sleeveScale
-                            scaleY = sleeveScale
-                        }
                         .boxSetSleeves(sleeves),
                 )
             }
@@ -333,9 +307,6 @@ internal fun TvCardOverlays(
         hasProgressBar = !wide && hasProgressBar,
     )
 }
-
-/** tv-material's focus scale easing (SurfaceScaleTokens.enterEasing). */
-private val SleeveScaleEasing = CubicBezierEasing(0f, 0f, 0.2f, 1f)
 
 /** Hoisted so every card shares one instance instead of allocating a shape per composition. */
 private val TvMediaCardShape = RoundedCornerShape(8.dp)

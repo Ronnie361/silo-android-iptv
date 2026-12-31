@@ -535,17 +535,6 @@ fun TvSkylineSectionFeed(
         if (restorationsInFlight == 0) armExploreAllReturn(section, rowIndex)
     }
 
-    // Keep a small window around RESTED focus hot. A raw D-pad move cancels the
-    // previous job immediately, but the new identity starts no speculative
-    // work until the marquee's focus-rest transaction commits it.
-    val settledFocus = settledFocusIdentity(
-        rawRowIndex = focusedRowIndex,
-        rawFocusedContentId = focusedContentId,
-        rawFocusedMarqueeId = rows.getOrNull(focusedRowIndex)
-            ?.let { row -> focusedContentId?.let { contentId -> "${row.id}#$contentId" } },
-        settledMarqueeId = marquee.content?.id,
-    )
-    val prefetchLogos = LocalShowTitleArt.current
     val density = LocalDensity.current
     val heroPreload = remember(density) {
         with(density) {
@@ -558,75 +547,88 @@ fun TvSkylineSectionFeed(
             )
         }
     }
-    LaunchedEffect(rows, settledFocus, fetchDetail, prefetchLogos, heroPreload) {
-        val focus = settledFocus ?: return@LaunchedEffect
-        val row = rows.getOrNull(focus.rowIndex) ?: return@LaunchedEffect
-        // A row of collections warms its cards' backdrops through their
-        // stand-ins; their detail fetch is a no-op (see fetchDetail).
-        val window = settledPrefetchItems(
-            items = row.tvMarqueeItems(),
-            rawFocusedContentId = focus.contentId,
-            settledContentId = focus.contentId,
-            radius = HeroFocusPrefetchRadius,
+    // Keep a small window around RESTED focus hot when neighbor prefetching is
+    // enabled. On 32-bit TV Lite (HeroFocusPrefetchRadius == 0), skip the effect
+    // altogether so browsing rows never fires speculative neighbor HTTP/decode work.
+    if (HeroFocusPrefetchRadius > 0) {
+        val settledFocus = settledFocusIdentity(
+            rawRowIndex = focusedRowIndex,
+            rawFocusedContentId = focusedContentId,
+            rawFocusedMarqueeId = rows.getOrNull(focusedRowIndex)
+                ?.let { row -> focusedContentId?.let { contentId -> "${row.id}#$contentId" } },
+            settledMarqueeId = marquee.content?.id,
         )
-        if (window.isEmpty()) return@LaunchedEffect
-        val loader = SingletonImageLoader.get(context)
+        val prefetchLogos = LocalShowTitleArt.current
+        LaunchedEffect(rows, settledFocus, fetchDetail, prefetchLogos, heroPreload) {
+            val focus = settledFocus ?: return@LaunchedEffect
+            val row = rows.getOrNull(focus.rowIndex) ?: return@LaunchedEffect
+            // A row of collections warms its cards' backdrops through their
+            // stand-ins; their detail fetch is a no-op (see fetchDetail).
+            val window = settledPrefetchItems(
+                items = row.tvMarqueeItems(),
+                rawFocusedContentId = focus.contentId,
+                settledContentId = focus.contentId,
+                radius = HeroFocusPrefetchRadius,
+            )
+            if (window.isEmpty()) return@LaunchedEffect
+            val loader = SingletonImageLoader.get(context)
 
-        coroutineScope {
-            window.map { item ->
-                async {
-                    coroutineScope {
-                        val seriesBackdrop = item.seriesHeroBackdrop()
-                        val artwork = buildList {
-                            (seriesBackdrop?.url ?: item.backdropUrl)?.takeIf { it.isNotBlank() }?.let { url ->
-                                add(
-                                    ImageRequest.Builder(context)
-                                        .data(url)
-                                        .size(heroPreload.backdropWidth, heroPreload.backdropHeight)
-                                        .build(),
-                                )
-                            }
-                            // No logo is drawn with title art off; don't fetch one.
-                            item.logoUrl?.takeIf { prefetchLogos && it.isNotBlank() }?.let { url ->
-                                add(
-                                    ImageRequest.Builder(context)
-                                        .data(url)
-                                        .size(heroPreload.logoWidth, heroPreload.logoHeight)
-                                        .build(),
-                                )
-                            }
-                        }
-                        val artworkJobs = artwork.map { request ->
-                            async { runCatching { loader.execute(request) } }
-                        }
-                        val detailJob = async {
-                            val contentId = item.contentId
-                            if (!marquee.beginEnrichmentRequest(contentId)) return@async
-                            try {
-                                val detail = runCatching { fetchDetail(contentId) }.getOrNull()
-                                    ?: return@async
-                                val enrichment = TvMarqueeEnrichment.from(detail)
-                                marquee.applyEnrichment(contentId, enrichment)
-                                // The hero keeps a card's own series backdrop.
-                                enrichment.backdropUrl?.takeIf { seriesBackdrop == null && it.isNotBlank() }?.let { url ->
-                                    runCatching {
-                                        loader.execute(
-                                            ImageRequest.Builder(context)
-                                                .data(url)
-                                                .size(heroPreload.backdropWidth, heroPreload.backdropHeight)
-                                                .build(),
-                                        )
-                                    }
+            coroutineScope {
+                window.map { item ->
+                    async {
+                        coroutineScope {
+                            val seriesBackdrop = item.seriesHeroBackdrop()
+                            val artwork = buildList {
+                                (seriesBackdrop?.url ?: item.backdropUrl)?.takeIf { it.isNotBlank() }?.let { url ->
+                                    add(
+                                        ImageRequest.Builder(context)
+                                            .data(url)
+                                            .size(heroPreload.backdropWidth, heroPreload.backdropHeight)
+                                            .build(),
+                                    )
                                 }
-                            } finally {
-                                marquee.finishEnrichmentRequest(contentId)
+                                // No logo is drawn with title art off; don't fetch one.
+                                item.logoUrl?.takeIf { prefetchLogos && it.isNotBlank() }?.let { url ->
+                                    add(
+                                        ImageRequest.Builder(context)
+                                            .data(url)
+                                            .size(heroPreload.logoWidth, heroPreload.logoHeight)
+                                            .build(),
+                                    )
+                                }
                             }
+                            val artworkJobs = artwork.map { request ->
+                                async { runCatching { loader.execute(request) } }
+                            }
+                            val detailJob = async {
+                                val contentId = item.contentId
+                                if (!marquee.beginEnrichmentRequest(contentId)) return@async
+                                try {
+                                    val detail = runCatching { fetchDetail(contentId) }.getOrNull()
+                                        ?: return@async
+                                    val enrichment = TvMarqueeEnrichment.from(detail)
+                                    marquee.applyEnrichment(contentId, enrichment)
+                                    // The hero keeps a card's own series backdrop.
+                                    enrichment.backdropUrl?.takeIf { seriesBackdrop == null && it.isNotBlank() }?.let { url ->
+                                        runCatching {
+                                            loader.execute(
+                                                ImageRequest.Builder(context)
+                                                    .data(url)
+                                                    .size(heroPreload.backdropWidth, heroPreload.backdropHeight)
+                                                    .build(),
+                                            )
+                                        }
+                                    }
+                                } finally {
+                                    marquee.finishEnrichmentRequest(contentId)
+                                }
+                            }
+                            artworkJobs.awaitAll()
+                            detailJob.await()
                         }
-                        artworkJobs.awaitAll()
-                        detailJob.await()
                     }
-                }
-            }.awaitAll()
+                }.awaitAll()
+            }
         }
     }
     // A framed cover prefers a real backdrop from detail, then a sharper poster.
@@ -1269,7 +1271,7 @@ private data class HeroPreloadSizes(
     val coverHeight: Int,
 )
 
-private const val HeroFocusPrefetchRadius = 2
+private const val HeroFocusPrefetchRadius = 0
 
 /** tvOS MediaRow cardSpacing 40pt maps to 20dp. */
 internal val TvSkylineItemSpacing = 20.dp

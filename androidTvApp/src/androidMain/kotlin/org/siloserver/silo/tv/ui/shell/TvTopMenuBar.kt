@@ -1,7 +1,5 @@
 package org.siloserver.silo.tv.ui.shell
 
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -415,11 +413,7 @@ fun TvTopMenuBar(
     // Focus-driven dim (§5.1): full opacity while the bar is focused, dimmed
     // otherwise. Composed (multiplied) with the scroll-visibility alpha below
     // so the hide-on-scroll slide still fades the bar all the way out.
-    val dimAlpha by animateFloatAsState(
-        targetValue = if (isMenuFocused) 1f else TvSkyline.barDimmedOpacity,
-        animationSpec = tween(durationMillis = 200),
-        label = "tvTopMenuBarDim",
-    )
+    val dimAlpha = if (isMenuFocused) 1f else TvSkyline.barDimmedOpacity
 
     // Where focus lands when it enters the bar from content (UP) — always the
     // currently-selected tab, not whatever the geometric focus search would

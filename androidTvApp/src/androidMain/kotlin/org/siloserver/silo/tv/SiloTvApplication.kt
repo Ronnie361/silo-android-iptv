@@ -101,27 +101,6 @@ class SiloTvApplication : Application(), Configuration.Provider, SingletonImageL
         }.onFailure {
             android.util.Log.w("SiloTvApplication", "WorkManager.initialize failed (already initialised?)", it)
         }
-        // Refresh the launcher's Watch Next row whenever playback ends. Built off
-        // the main thread, since it creates the playback session managers.
-        // Guarded: without it the hourly refresh still runs.
-        kotlinx.coroutines.CoroutineScope(
-            kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default,
-        ).launch {
-            runCatching {
-                val koin = koinApp.koin
-                koin.get<org.siloserver.silo.tv.watchnext.WatchNextSeeder>().seedAfterPlayback(
-                    sessions = listOf(
-                        koin.get<org.siloserver.silo.common.player.PlaybackSessionLifecycle>().state,
-                        koin.get<org.siloserver.silo.common.player.PlaybackSessionLifecycle>(
-                            org.siloserver.silo.common.di.AUDIOBOOK_PLAYBACK_SESSION_LIFECYCLE_QUALIFIER,
-                        ).state,
-                    ),
-                    hasTemporaryScope = koin.get<org.siloserver.silo.network.TokenManager>()::hasTemporaryScope,
-                )
-            }.onFailure {
-                android.util.Log.w("SiloTvApplication", "Watch Next playback refresh init failed: ${it::class.simpleName}")
-            }
-        }
         // Use the active server's local address at home (LocalRouteController).
         // Guarded — without it every request stays on the saved address.
         runCatching {
@@ -154,15 +133,6 @@ class SiloTvApplication : Application(), Configuration.Provider, SingletonImageL
         }.onFailure {
             android.util.Log.w("SiloTvApplication", "Silo Direct starter init failed: ${it::class.simpleName}")
         }
-        // Measure the connection in the background after sign-in and each
-        // return to the foreground, for Auto quality and Settings. Guarded —
-        // without it playback sends no estimate.
-        runCatching {
-            koinApp.koin.get<org.siloserver.silo.common.player.probe.BandwidthProbeScheduler>()
-                .start(androidx.lifecycle.ProcessLifecycleOwner.get().lifecycle)
-        }.onFailure {
-            android.util.Log.w("SiloTvApplication", "Bandwidth probe scheduler init failed: ${it::class.simpleName}")
-        }
         // Direct HD Audio Passthrough (#823): the player's audio output and
         // the capability manager read one switch; the profile's setting drives
         // it. Guarded: without it the switch stays off, as before.
@@ -188,68 +158,93 @@ class SiloTvApplication : Application(), Configuration.Provider, SingletonImageL
                         true
                     }
                     .collect { enabled ->
-                    if (enabled != appPackedPassthrough.enabled) {
-                        android.util.Log.i(
-                            org.siloserver.silo.common.player.audio.APP_PACKED_PASSTHROUGH_LOG_TAG,
-                            "Direct HD Audio Passthrough ${if (enabled) "on" else "off"}",
-                        )
+                        if (enabled != appPackedPassthrough.enabled) {
+                            android.util.Log.i(
+                                org.siloserver.silo.common.player.audio.APP_PACKED_PASSTHROUGH_LOG_TAG,
+                                "Direct HD Audio Passthrough ${if (enabled) "on" else "off"}",
+                            )
+                        }
+                        appPackedPassthrough.set(enabled)
                     }
-                    appPackedPassthrough.set(enabled)
-                }
             }
         }.onFailure {
             android.util.Log.w("SiloTvApplication", "App-packed passthrough binding failed: ${it::class.simpleName}")
         }
-        // Send the playback telemetry an earlier launch left unsent: route
-        // events whose send failed on the network. Off the main thread.
-        // Guarded — never load-bearing for cold start.
-        runCatching {
-            org.siloserver.silo.common.player.RouteEventReplayStarter(
-                registry = koinApp.koin.get(),
-                playback = koinApp.koin.get(),
-            ).start()
-        }.onFailure {
-            android.util.Log.w("SiloTvApplication", "Route event replay starter init failed: ${it::class.simpleName}")
-        }
-        // Drain the user-state outbox (Track B) on launch + when connectivity
-        // returns. Guarded — never load-bearing for cold start.
-        runCatching {
-            org.siloserver.silo.common.data.sync.OutboxSyncStarter(
-                context = this@SiloTvApplication,
-                registry = koinApp.koin.get(),
-            ).start()
-        }.onFailure {
-            android.util.Log.w("SiloTvApplication", "Outbox sync starter init failed", it)
-        }
-        // Reclaim the disk and Room rows of servers the user has removed.
-        // Derived from "rows with no registry entry", so it is idempotent, also
-        // cleans installs that removed servers before this existed, and cannot
-        // strand anything if a pass is interrupted. Guarded — never load-bearing
-        // for cold start.
-        runCatching {
-            org.siloserver.silo.common.downloads.installOrphanedServerDataPurge(
-                context = this@SiloTvApplication,
-                registry = koinApp.koin.get(),
-                database = koinApp.koin.get(),
-                storage = koinApp.koin.get(),
-                legacyImporter = koinApp.koin.getOrNull(),
-            )
-        }.onFailure {
-            android.util.Log.w("SiloTvApplication", "Orphaned server purge init failed", it)
-        }
-        // One-time migration: drain the legacy .record.json download sidecar tree
-        // into Room so pre-cutover downloads keep their metadata. Guarded — runs
-        // off the main thread, never load-bearing for cold start.
-        runCatching {
-            val importer = koinApp.koin.get<org.siloserver.silo.common.downloads.LegacyDownloadImporter>()
-            kotlinx.coroutines.CoroutineScope(
-                kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO,
-            ).launch {
-                runCatching { importer.awaitImport(System.currentTimeMillis()) }
-                    .onFailure { android.util.Log.w("SiloTvApplication", "Legacy download import failed", it) }
+        // Defer non-critical cold-start housekeeping off the launch path so
+        // low-powered 32-bit Android TV boxes reach the first frame quickly.
+        kotlinx.coroutines.CoroutineScope(
+            kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO,
+        ).launch {
+            delay(4_000L)
+            val koin = koinApp.koin
+            // Refresh the launcher's Watch Next row whenever playback ends.
+            // Guarded: without it the hourly refresh still runs.
+            runCatching {
+                koin.get<org.siloserver.silo.tv.watchnext.WatchNextSeeder>().seedAfterPlayback(
+                    sessions = listOf(
+                        koin.get<org.siloserver.silo.common.player.PlaybackSessionLifecycle>().state,
+                        koin.get<org.siloserver.silo.common.player.PlaybackSessionLifecycle>(
+                            org.siloserver.silo.common.di.AUDIOBOOK_PLAYBACK_SESSION_LIFECYCLE_QUALIFIER,
+                        ).state,
+                    ),
+                    hasTemporaryScope = koin.get<org.siloserver.silo.network.TokenManager>()::hasTemporaryScope,
+                )
+            }.onFailure {
+                android.util.Log.w("SiloTvApplication", "Watch Next playback refresh init failed: ${it::class.simpleName}")
             }
-        }.onFailure {
-            android.util.Log.w("SiloTvApplication", "Legacy download importer init failed", it)
+            // Measure the connection in the background after sign-in and each
+            // return to the foreground, for Auto quality and Settings. Guarded —
+            // without it playback sends no estimate. ProcessLifecycleOwner
+            // observer registration must run on the main thread.
+            runCatching {
+                val scheduler = koin.get<org.siloserver.silo.common.player.probe.BandwidthProbeScheduler>()
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    scheduler.start(androidx.lifecycle.ProcessLifecycleOwner.get().lifecycle)
+                }
+            }.onFailure {
+                android.util.Log.w("SiloTvApplication", "Bandwidth probe scheduler init failed: ${it::class.simpleName}")
+            }
+            // Send the playback telemetry an earlier launch left unsent: route
+            // events whose send failed on the network. Guarded — never load-bearing.
+            runCatching {
+                org.siloserver.silo.common.player.RouteEventReplayStarter(
+                    registry = koin.get(),
+                    playback = koin.get(),
+                ).start()
+            }.onFailure {
+                android.util.Log.w("SiloTvApplication", "Route event replay starter init failed: ${it::class.simpleName}")
+            }
+            // Drain the user-state outbox (Track B) on launch + when connectivity
+            // returns. Guarded — never load-bearing for cold start.
+            runCatching {
+                org.siloserver.silo.common.data.sync.OutboxSyncStarter(
+                    context = this@SiloTvApplication,
+                    registry = koin.get(),
+                ).start()
+            }.onFailure {
+                android.util.Log.w("SiloTvApplication", "Outbox sync starter init failed", it)
+            }
+            // Reclaim the disk and Room rows of servers the user has removed.
+            // Guarded — never load-bearing for cold start.
+            runCatching {
+                org.siloserver.silo.common.downloads.installOrphanedServerDataPurge(
+                    context = this@SiloTvApplication,
+                    registry = koin.get(),
+                    database = koin.get(),
+                    storage = koin.get(),
+                    legacyImporter = koin.getOrNull(),
+                )
+            }.onFailure {
+                android.util.Log.w("SiloTvApplication", "Orphaned server purge init failed", it)
+            }
+            // One-time migration: drain the legacy .record.json download sidecar
+            // tree into Room so pre-cutover downloads keep their metadata.
+            runCatching {
+                val importer = koin.get<org.siloserver.silo.common.downloads.LegacyDownloadImporter>()
+                importer.awaitImport(System.currentTimeMillis())
+            }.onFailure {
+                android.util.Log.w("SiloTvApplication", "Legacy download import failed", it)
+            }
         }
     }
 

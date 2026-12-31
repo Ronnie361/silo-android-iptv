@@ -5,10 +5,8 @@ package org.siloserver.silo.tv.iptv
 import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -76,6 +74,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -86,6 +85,9 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.tv.material3.Icon
 import androidx.tv.material3.Text
 import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
+import coil3.request.allowRgb565
+import coil3.request.crossfade
 import kotlinx.coroutines.delay
 import org.siloserver.silo.iptv.IptvChannel
 import org.siloserver.silo.iptv.IptvGuideTimeline
@@ -344,8 +346,8 @@ fun IptvTvPlayerScreen(
         // Player Chrome Scrim & Controls (03-player-live.png / 04-player-behind-live.png)
         AnimatedVisibility(
             visible = controlsVisible && activePanel == PlayerOverlayPanel.NONE,
-            enter = fadeIn(IptvDesignTokens.easeTween(220)),
-            exit = fadeOut(IptvDesignTokens.easeTween(280)),
+            enter = EnterTransition.None,
+            exit = ExitTransition.None,
             modifier = Modifier.fillMaxSize(),
         ) {
             Box(
@@ -388,8 +390,17 @@ fun IptvTvPlayerScreen(
                             contentAlignment = Alignment.Center,
                         ) {
                             if (!ch?.logoUrl.isNullOrBlank()) {
+                                val context = LocalContext.current
+                                val logoRequest = remember(ch?.logoUrl) {
+                                    ImageRequest.Builder(context)
+                                        .data(ch?.logoUrl)
+                                        .size(72, 72)
+                                        .allowRgb565(true)
+                                        .crossfade(false)
+                                        .build()
+                                }
                                 AsyncImage(
-                                    model = ch?.logoUrl,
+                                    model = logoRequest,
                                     contentDescription = ch?.name,
                                     contentScale = ContentScale.Fit,
                                     modifier = Modifier.size(28.dp),
@@ -662,8 +673,8 @@ fun IptvTvPlayerScreen(
         // Top-right Playback Stats HUD (05-stats-hud.png)
         AnimatedVisibility(
             visible = showStatsHud && activePanel == PlayerOverlayPanel.NONE,
-            enter = fadeIn(IptvDesignTokens.easeTween(250)),
-            exit = fadeOut(IptvDesignTokens.easeTween(220)),
+            enter = EnterTransition.None,
+            exit = ExitTransition.None,
             modifier = Modifier
                 .align(Alignment.TopEnd)
                 .padding(top = 24.dp, end = 28.dp),
@@ -678,8 +689,8 @@ fun IptvTvPlayerScreen(
         // Slide-over Audio Track Picker (19-player-audio-tracks.png)
         AnimatedVisibility(
             visible = activePanel == PlayerOverlayPanel.AUDIO,
-            enter = fadeIn(IptvDesignTokens.easeTween(200)),
-            exit = fadeOut(IptvDesignTokens.easeTween(180)),
+            enter = EnterTransition.None,
+            exit = ExitTransition.None,
             modifier = Modifier
                 .align(Alignment.TopEnd)
                 .padding(top = 28.dp, end = 28.dp),
@@ -721,8 +732,8 @@ fun IptvTvPlayerScreen(
         // Slide-over Playback Menu (20-player-playback-menu.png)
         AnimatedVisibility(
             visible = activePanel == PlayerOverlayPanel.PLAYBACK_MENU,
-            enter = slideInHorizontally(IptvDesignTokens.easeTween(260)) { it } + fadeIn(),
-            exit = slideOutHorizontally(IptvDesignTokens.easeTween(220)) { it } + fadeOut(),
+            enter = EnterTransition.None,
+            exit = ExitTransition.None,
             modifier = Modifier
                 .align(Alignment.CenterEnd)
                 .padding(end = 28.dp, top = 24.dp, bottom = 24.dp),
@@ -812,8 +823,8 @@ fun IptvTvPlayerScreen(
         // Slide-over Mini-Guide channel switcher
         AnimatedVisibility(
             visible = activePanel == PlayerOverlayPanel.MINI_GUIDE,
-            enter = slideInHorizontally(IptvDesignTokens.easeTween(260)) { -it } + fadeIn(),
-            exit = slideOutHorizontally(IptvDesignTokens.easeTween(220)) { -it } + fadeOut(),
+            enter = EnterTransition.None,
+            exit = ExitTransition.None,
             modifier = Modifier
                 .align(Alignment.CenterStart)
                 .padding(start = 28.dp, top = 24.dp, bottom = 24.dp),

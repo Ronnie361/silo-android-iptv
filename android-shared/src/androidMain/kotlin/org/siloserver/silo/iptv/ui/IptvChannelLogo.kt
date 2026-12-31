@@ -22,14 +22,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
+import coil3.request.allowRgb565
 import coil3.request.crossfade
 
 /**
  * Memory-safe, downsampled channel logo tile for scrolling lists and EPG rows.
  *
- * Explicitly constrains Coil decode dimensions to [decodeSizePx] and disables
- * crossfade animations so 2000x2000 provider PNGs never cause GC stalls or
- * frame drops on 32-bit Android TV boxes or phones.
+ * Explicitly constrains Coil decode dimensions to [decodeSizePx], enables
+ * RGB_565 for opaque logos, and disables crossfade animations so 2000x2000
+ * provider PNGs never cause GC stalls or frame drops on 32-bit Android TV
+ * boxes or phones.
  */
 @Composable
 fun IptvChannelLogoTile(
@@ -39,7 +41,7 @@ fun IptvChannelLogoTile(
     showLogo: Boolean,
     tileSize: Dp,
     cornerRadius: Dp,
-    decodeSizePx: Int = 96,
+    decodeSizePx: Int = 72,
     fallbackFontSize: TextUnit = 9.sp,
     modifier: Modifier = Modifier,
 ) {
@@ -59,6 +61,7 @@ fun IptvChannelLogoTile(
                 ImageRequest.Builder(context)
                     .data(logoUrl)
                     .size(decodeSizePx, decodeSizePx)
+                    .allowRgb565(true)
                     .crossfade(false)
                     .build()
             }

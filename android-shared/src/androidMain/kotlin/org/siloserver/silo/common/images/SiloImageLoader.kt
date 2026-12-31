@@ -15,6 +15,7 @@ import coil3.request.ErrorResult
 import coil3.request.ImageRequest
 import coil3.request.Options
 import coil3.request.SuccessResult
+import coil3.request.allowRgb565
 import coil3.request.crossfade
 import okio.Path.Companion.toOkioPath
 import org.siloserver.silo.network.SiloOkHttp
@@ -28,19 +29,17 @@ import java.io.File
  * (each Application's `SingletonImageLoader.Factory` delegates here so the
  * two can't drift):
  *
- * - A generous on-disk artwork cache so posters/backdrops survive between
- *   sessions (Coil's default disk cap is small — 2% of free space, capped at
- *   250MB).
+ * - A bounded on-disk artwork cache (96 MiB) so posters/backdrops survive
+ *   between sessions without excessive flash wear on 8 GB TV boxes.
  * - An explicitly registered OkHttp fetcher on [SiloOkHttp.imageClient] so
  *   artwork shares the API clients' warm connection pool instead of a
  *   service-loader-built default client.
  * - Concurrent requests for the same URL share one download
  *   ([SharedDownloadFetcherFactory]).
  * - Memory cache matches Coil's standard-heap fraction (20% of
- *   [ActivityManager.getMemoryClass], or 15% on low-RAM devices) even when the
- *   app opts into `android:largeHeap`, avoiding 2–3x bitmap cache growth and
- *   extra physical-RAM / LMK pressure on TV (and Java-heap pressure on API
- *   24–25) when `largeHeap` is enabled for playback.
+ *   [ActivityManager.getMemoryClass], or 15% on low-RAM devices), capped at
+ *   32 MiB on 32-bit TV Lite builds, with RGB_565 enabled for opaque artwork
+ *   to halve bitmap RAM pressure.
  *
  * API decoding resolves artwork against its supplying response origin before
  * it reaches Coil. This covers direct requests and media-session loading, and
@@ -49,20 +48,21 @@ import java.io.File
  */
 fun buildSiloImageLoader(context: PlatformContext, cacheDir: File): ImageLoader =
     ImageLoader.Builder(context)
-        .crossfade(true)
+        .crossfade(false)
+        .allowRgb565(true)
         .eventListenerFactory { DiagnosticsImageEventListener() }
         .components {
             add(SharedDownloadFetcherFactory(OkHttpNetworkFetcherFactory(callFactory = { SiloOkHttp.imageClient })))
         }
         .memoryCache {
             MemoryCache.Builder()
-                .maxSizeBytes(siloImageMemoryCacheBytes(context))
+                .maxSizeBytes(minOf(siloImageMemoryCacheBytes(context), MAX_IMAGE_MEMORY_CACHE_BYTES))
                 .build()
         }
         .diskCache {
             DiskCache.Builder()
                 .directory(cacheDir.resolve("image_cache").toOkioPath())
-                .maxSizeBytes(512L * 1024 * 1024)
+                .maxSizeBytes(DISK_IMAGE_CACHE_BYTES)
                 .build()
         }
         .build()
@@ -87,6 +87,8 @@ internal fun computeSiloImageMemoryCacheBytes(
 private const val DEFAULT_IMAGE_MEMORY_CLASS_MB = 256
 private const val DEFAULT_IMAGE_CACHE_PERCENT = 0.20
 private const val LOW_RAM_IMAGE_CACHE_PERCENT = 0.15
+private const val MAX_IMAGE_MEMORY_CACHE_BYTES = 32L * 1024 * 1024
+private const val DISK_IMAGE_CACHE_BYTES = 96L * 1024 * 1024
 
 private class DiagnosticsImageEventListener : EventListener() {
     private var stage = DiagnosticsImageStage.UNKNOWN

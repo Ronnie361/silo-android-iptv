@@ -1,0 +1,272 @@
+name: IPTV Android TV Lite 32-bit APK (Minified)
+
+# Builds a fast, dedicated 32-bit (`armeabi-v7a` only) R8-minified,
+# Baseline-Profile-optimized Android TV Lite release APK on every push to
+# `iptv-tv-lite` (or manual dispatch) and publishes it to the rolling
+# `tv-lite-latest` GitHub pre-release (never replacing the main Latest release).
+#
+# Signing:
+#   Uses the exact same permanent signing key secrets as `iptv-release.yml`
+#   so the Lite APK upgrades in place over `v1.0` / `v1.0.1` with zero uninstall:
+#     - SILO_RELEASE_KEYSTORE_B64       (base64 of ~/.config/silo-iptv/silo-iptv-release.jks)
+#     - SILO_RELEASE_KEYSTORE_PASSWORD  (contents of ~/.config/silo-iptv/keystore_password)
+#   If those secrets are absent, falls back to -PallowDebugReleaseSigning=true.
+
+on:
+  push:
+    branches:
+      - iptv-tv-lite
+  workflow_dispatch:
+    inputs:
+      release_version:
+        description: "Optional version to publish as a GitHub Release (e.g. 1.0.1-lite32 -> tag v1.0.1-lite32). Leave empty for rolling tv-lite-latest only."
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: iptv-tv-lite-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: IPTV & Player Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+
+      - name: Accept Android SDK licenses
+        run: (yes || true) | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+
+      - name: Cache Robolectric Android runtimes
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-${{ runner.os }}-${{ hashFiles('gradle/libs.versions.toml', '**/build.gradle.kts') }}
+          restore-keys: |
+            robolectric-${{ runner.os }}-
+
+      - name: Run IPTV & load-control unit tests
+        shell: bash
+        run: |
+          set -o pipefail
+          LOG_FILE="${RUNNER_TEMP}/iptv-tests.log"
+          DELAYS=(30 60 90)
+          for attempt in 1 2 3 4; do
+            if ./gradlew \
+              -Dorg.gradle.jvmargs="-Xmx4g -Dfile.encoding=UTF-8" \
+              :shared:testDebugUnitTest --tests "org.siloserver.silo.iptv.*" \
+              :android-shared:testDebugUnitTest \
+                --tests "org.siloserver.silo.iptv.*" \
+                --tests "org.siloserver.silo.common.player.SiloLoadControlTest" \
+                --tests "org.siloserver.silo.common.player.PlaybackBufferPolicyTest" \
+              --max-workers=2 2>&1 | tee "${LOG_FILE}"; then
+              exit 0
+            fi
+            if [ "${attempt}" -lt 4 ] && grep -Eqi '(429|Too Many Requests|403|Could not GET|Could not download|Connection reset|timed out)' "${LOG_FILE}"; then
+              delay="${DELAYS[$((attempt - 1))]}"
+              echo "Attempt ${attempt} hit a transient Maven/network error, retrying in ${delay}s..."
+              sleep "${delay}"
+            else
+              break
+            fi
+          done
+          SUMMARY="$(grep -E '(FAILED|Error:|Exception:|Could not |Received status code|FAILURE:|> )' "${LOG_FILE}" | tail -n 20 | tr '\n' ' ' | cut -c1-1200)"
+          echo "::error title=Unit test failure::${SUMMARY:-Gradle test task failed}"
+          exit 1
+
+  build-tv-lite:
+    name: Build Android TV Lite 32-bit APK (R8)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+
+      - name: Accept Android SDK licenses
+        run: (yes || true) | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+
+      - name: Configure persistent release signing
+        env:
+          KEYSTORE_B64: ${{ secrets.SILO_RELEASE_KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.SILO_RELEASE_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -n "${KEYSTORE_B64}" ] && [ -n "${KEYSTORE_PASS}" ]; then
+            KEYSTORE_PATH="${RUNNER_TEMP}/silo-iptv-release.jks"
+            printf '%s' "${KEYSTORE_B64}" | tr -d '[:space:]' | base64 --decode > "${KEYSTORE_PATH}"
+            chmod 600 "${KEYSTORE_PATH}"
+            echo "SILO_RELEASE_KEYSTORE=${KEYSTORE_PATH}" >> "${GITHUB_ENV}"
+            echo "SILO_RELEASE_KEY_ALIAS=silo-iptv" >> "${GITHUB_ENV}"
+            echo "HAS_PERSISTENT_SIGNING=true" >> "${GITHUB_ENV}"
+          else
+            echo "HAS_PERSISTENT_SIGNING=false" >> "${GITHUB_ENV}"
+          fi
+
+      - name: Assemble minified Android TV Lite 32-bit release APK
+        env:
+          SILO_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.SILO_RELEASE_KEYSTORE_PASSWORD }}
+          IPTV_CLOUD_SYNC_URL: ${{ secrets.IPTV_CLOUD_SYNC_URL }}
+          IPTV_CLOUD_SYNC_APP_KEY: ${{ secrets.IPTV_CLOUD_SYNC_APP_KEY }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+        run: |
+          CLEAN_VER="${RELEASE_VERSION#v}"
+          if [ -n "${CLEAN_VER}" ]; then
+            case "${CLEAN_VER}" in
+              *-lite*) VERSION_NAME="${CLEAN_VER}" ;;
+              *) VERSION_NAME="${CLEAN_VER}-lite32" ;;
+            esac
+          else
+            VERSION_NAME="1.0.1-lite32"
+          fi
+          LITE_VERSION_CODE=$(( 10000 + ${{ github.run_number }} ))
+          ./gradlew \
+            -Dorg.gradle.jvmargs="-Xmx6g -Dfile.encoding=UTF-8" \
+            -PallowDebugReleaseSigning=true \
+            -PsiloLite32=true \
+            -PsiloVersionName="${VERSION_NAME}" \
+            -PsiloVersionCode="${LITE_VERSION_CODE}" \
+            -PsiloBuildNumber="$(( ${{ github.run_number }} % 999 + 1 ))" \
+            :androidTvApp:assembleRelease \
+            --max-workers=2
+
+      - name: Stage Android TV Lite 32-bit APK
+        run: |
+          mkdir -p dist-tv-lite
+          cp androidTvApp/build/outputs/apk/release/androidTvApp-armeabi-v7a-release.apk \
+            dist-tv-lite/silo-android-iptv-tv-lite-32bit-armeabi-v7a.apk
+          ls -lh dist-tv-lite/
+
+      - name: Upload Android TV Lite 32-bit APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: iptv-tv-lite-apk
+          path: dist-tv-lite/*.apk
+          retention-days: 1
+
+  publish:
+    name: Publish Android TV Lite Release APK
+    needs: [test, build-tv-lite]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Download Android TV Lite 32-bit APK
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: iptv-tv-lite-apk
+          path: dist-tv-lite
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT_SHA: ${{ github.sha }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          HAS_KEYSTORE: ${{ secrets.SILO_RELEASE_KEYSTORE_B64 != '' && secrets.SILO_RELEASE_KEYSTORE_PASSWORD != '' }}
+        run: |
+          ls -lh dist-tv-lite/
+          SHORT_SHA="${COMMIT_SHA:0:9}"
+          if [ "${HAS_KEYSTORE}" = "true" ]; then
+            SIGNING_NOTE="Signed with your **persistent release key** (upgrades in place over \`v1.0\` / \`v1.0.1\` without uninstalling)."
+          else
+            SIGNING_NOTE="Signed with an ephemeral debug key (add \`SILO_RELEASE_KEYSTORE_B64\` & \`SILO_RELEASE_KEYSTORE_PASSWORD\` repo secrets for in-place updates)."
+          fi
+
+          # 1) Always update the rolling tv-lite-latest pre-release (never Latest)
+          LATEST_TAG="tv-lite-latest"
+          LATEST_NOTES=$(cat <<EOF
+          Latest **32-bit Lite (\`armeabi-v7a\`) minified Release (R8 + Baseline Profile)** Android TV build from branch \`iptv-tv-lite\` (\`${SHORT_SHA}\`, build #${GITHUB_RUN_NUMBER}).
+          ${SIGNING_NOTE}
+
+          Tuned specifically for low-RAM 32-bit ARMv7a Android TV boxes (stripped shaders/blurs/shadows/animations, smaller bitmap & player memory footprint, full Silo + IPTV + Cloud Sync feature parity).
+
+          ### Download
+          - **Android TV Lite (32-bit \`armeabi-v7a\`):** \`silo-android-iptv-tv-lite-32bit-armeabi-v7a.apk\`
+          EOF
+          )
+
+          if gh release view "${LATEST_TAG}" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${LATEST_TAG}" dist-tv-lite/*.apk --clobber -R "${GITHUB_REPOSITORY}"
+            gh release edit "${LATEST_TAG}" \
+              -R "${GITHUB_REPOSITORY}" \
+              --title "Silo Android TV Lite 32-bit (Latest)" \
+              --notes "${LATEST_NOTES}" \
+              --target "${COMMIT_SHA}" \
+              --prerelease \
+              --latest=false
+          else
+            gh release create "${LATEST_TAG}" dist-tv-lite/*.apk \
+              -R "${GITHUB_REPOSITORY}" \
+              --title "Silo Android TV Lite 32-bit (Latest)" \
+              --notes "${LATEST_NOTES}" \
+              --target "${COMMIT_SHA}" \
+              --prerelease \
+              --latest=false
+          fi
+
+          # 2) If release_version was supplied, also publish a versioned GitHub Release (never replacing main Latest)
+          CLEAN_VER="${RELEASE_VERSION#v}"
+          if [ -n "${CLEAN_VER}" ]; then
+            case "${CLEAN_VER}" in
+              *-lite*) ;;
+              *) CLEAN_VER="${CLEAN_VER}-lite32" ;;
+            esac
+            VER_TAG="v${CLEAN_VER}"
+            VER_NOTES=$(cat <<EOF
+          ## Silo Android TV Lite 32-bit v${CLEAN_VER}
+
+          Dedicated **32-bit Lite (\`armeabi-v7a\`) minified Release (R8 + Baseline Profile)** build for low-RAM Android TV boxes (\`${SHORT_SHA}\`, build #${GITHUB_RUN_NUMBER}).
+          ${SIGNING_NOTE}
+
+          ### About This 32-bit Lite Build
+          - **Single-ABI 32-bit (\`armeabi-v7a\`) APK:** Smaller download and install footprint tailored for 32-bit Android TV set-top boxes and sticks.
+          - **Lightweight GPU & Memory Profile:** Strips heavy shaders, Gaussian blurs, drop shadows, and transition animations while keeping crisp D-pad focus highlights and full Silo + IPTV functionality.
+          - **In-Place Upgrade Compatible:** Shares \`org.siloserver.silo\` application ID and persistent signing key with main Silo Android IPTV releases so your login, IPTV sources, and Cloud Sync carry over seamlessly.
+
+          ### Download
+          - **Android TV Lite (32-bit \`armeabi-v7a\`):** \`silo-android-iptv-tv-lite-32bit-armeabi-v7a.apk\`
+          EOF
+          )
+
+            if gh release view "${VER_TAG}" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+              gh release upload "${VER_TAG}" dist-tv-lite/*.apk --clobber -R "${GITHUB_REPOSITORY}"
+              gh release edit "${VER_TAG}" \
+                -R "${GITHUB_REPOSITORY}" \
+                --title "Silo Android TV Lite 32-bit v${CLEAN_VER}" \
+                --notes "${VER_NOTES}" \
+                --target "${COMMIT_SHA}" \
+                --prerelease=false \
+                --latest=false
+            else
+              gh release create "${VER_TAG}" dist-tv-lite/*.apk \
+                -R "${GITHUB_REPOSITORY}" \
+                --title "Silo Android TV Lite 32-bit v${CLEAN_VER}" \
+                --notes "${VER_NOTES}" \
+                --target "${COMMIT_SHA}" \
+                --latest=false
+            fi
+          fi

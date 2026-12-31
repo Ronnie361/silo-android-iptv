@@ -84,6 +84,15 @@ val isBuildingBundle = gradle.startParameter.taskNames.any {
     it.contains("bundle", ignoreCase = true)
 }
 
+// Dedicated 32-bit Android TV Lite build (`armeabi-v7a` only, skipping
+// `arm64-v8a`, `x86_64`, and `universal`). Defaults to true on the
+// `iptv-tv-lite` branch; pass `-PsiloLite32=false` to build all ABI splits.
+val siloLite32 = providers
+    .gradleProperty("siloLite32")
+    .orElse(providers.environmentVariable("SILO_LITE_32"))
+    .map(String::toBoolean)
+    .getOrElse(true)
+
 android {
     val allowDebugReleaseSigning = providers
         .gradleProperty("allowDebugReleaseSigning")
@@ -122,6 +131,8 @@ android {
         // override without rebuilding the shared module. See androidApp's
         // build.gradle.kts for rationale.
         buildConfigField("boolean", "FFMPEG_AUDIO_ENABLED", "true")
+        // Marker for the dedicated 32-bit Android TV Lite build (about/diagnostics).
+        buildConfigField("boolean", "IS_TV_LITE_32", "true")
     }
     // Lists the shipped languages in the system per-app language screen
     // (Settings → Apps → Silo → Language). Reads res/resources.properties.
@@ -194,8 +205,13 @@ android {
             // Off for bundle builds — the AAB handles per-ABI delivery itself.
             isEnable = !isBuildingBundle
             reset()
-            include("arm64-v8a", "armeabi-v7a", "x86_64")
-            isUniversalApk = true
+            if (siloLite32) {
+                include("armeabi-v7a")
+                isUniversalApk = false
+            } else {
+                include("arm64-v8a", "armeabi-v7a", "x86_64")
+                isUniversalApk = true
+            }
         }
     }
     compileOptions {

@@ -58,7 +58,6 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -386,13 +385,6 @@ internal fun TvModeTab(
                 scaleX = pressScale
                 scaleY = pressScale
             }
-            .shadow(
-                elevation = if (isFocused) 6.dp else 0.dp,
-                shape = CircleShape,
-                clip = false,
-                ambientColor = Color.White.copy(alpha = if (isFocused) 0.08f else 0f),
-                spotColor = Color.White.copy(alpha = if (isFocused) 0.08f else 0f),
-            )
             .height(26.dp)
             // Same outward white focus outline as Play and the selector
             // controls, without changing this row's stable measurements.

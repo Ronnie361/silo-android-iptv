@@ -33,7 +33,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -177,7 +176,6 @@ private fun TvDetailTrailerCard(
             modifier = Modifier
                 .width(235.dp)
                 .height(132.dp)
-                .shadow(if (isFocused) 16.dp else 7.dp, cardShape, clip = false)
                 .clip(cardShape)
                 .background(DarkSurfaceElevated)
                 .then(

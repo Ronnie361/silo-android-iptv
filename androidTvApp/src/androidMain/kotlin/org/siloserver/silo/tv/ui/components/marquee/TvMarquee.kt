@@ -35,7 +35,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -127,7 +126,6 @@ fun TvMarqueeButton(
     Row(
         modifier = modifier
             .graphicsLayer { scaleX = scale; scaleY = scale }
-            .shadow(if (focused) 12.dp else 0.dp, CircleShape, clip = false)
             .height(height)
             .clip(CircleShape)
             .then(
@@ -238,7 +236,6 @@ fun TvMarqueeCard(
     Column(
         modifier
             .width(width)
-            .shadow(20.dp, shape, clip = false)
             .clip(shape)
             .background(Color(0xFF1F1F1F).copy(alpha = 0.72f))
             .border(1.dp, MarqueeColors.Hairline, shape)

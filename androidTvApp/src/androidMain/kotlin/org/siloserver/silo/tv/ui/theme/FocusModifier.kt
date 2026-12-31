@@ -1,8 +1,5 @@
 package org.siloserver.silo.tv.ui.theme
 
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.border
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -14,22 +11,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.dp
-import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Border
 import androidx.tv.material3.CardDefaults
-import androidx.tv.material3.Glow
 import androidx.tv.material3.CardScale
-import org.siloserver.silo.common.ui.marquee.rememberReduceMotion
+import androidx.tv.material3.ExperimentalTvMaterial3Api
+import androidx.tv.material3.Glow
 
 /**
  * Signature focus grammar for non-Card focusables (rail items, chips, pills,
- * action rows). Composes:
- *
- *  - Small scale-on-focus
- *  - Neutral white outline
- *  - Soft shadow lift
+ * action rows): instant crisp focused border outline without spring scale or
+ * shadow elevation overhead.
  *
  * Every focusable surface in the TV UI uses either this modifier or
  * [siloCardDefaults] (for Cards) — pick the right one for the surface
@@ -38,44 +30,22 @@ import org.siloserver.silo.common.ui.marquee.rememberReduceMotion
 fun Modifier.siloFocus(
     interactionSource: MutableInteractionSource,
     shape: Shape = RoundedCornerShape(6.dp),
-    focusedScale: Float = 1.06f,
+    @Suppress("UNUSED_PARAMETER") focusedScale: Float = 1.06f,
     borderColor: Color = AccentLavender,
     borderWidth: androidx.compose.ui.unit.Dp = 2.dp,
 ): Modifier = composed {
     val focused by interactionSource.collectIsFocusedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (focused) focusedScale else 1f,
-        animationSpec = spring(
-            dampingRatio = 0.72f,
-            stiffness = 380f,
-        ),
-        label = "siloFocusScale",
-    )
-    val shadowElevation by animateFloatAsState(
-        targetValue = if (focused) 14f else 0f,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioNoBouncy,
-            stiffness = Spring.StiffnessMediumLow,
-        ),
-        label = "siloFocusShadow",
-    )
-    this
-        .graphicsLayer {
-            scaleX = scale
-            scaleY = scale
-            this.shadowElevation = shadowElevation
-            this.shape = shape
-            clip = false
-            ambientShadowColor = CardShadowColor
-            spotShadowColor = CardShadowColor
-        }
-        .border(
+    if (focused) {
+        this.border(
             border = BorderStroke(
-                width = if (focused) borderWidth else 0.dp,
-                color = if (focused) borderColor else Color.Transparent,
+                width = borderWidth,
+                color = borderColor,
             ),
             shape = shape,
         )
+    } else {
+        this
+    }
 }
 
 /**
@@ -92,16 +62,16 @@ object CardOutline {
     val shadowElevation = 12.dp
 }
 
-/** The [CardOutline] lift, or none when the system asks for reduced motion. */
+/** Disabled focus zoom on TV Lite builds so cards stay snappy with zero scale animation. */
 @Composable
-fun cardFocusedScale(focusedScale: Float = CardOutline.FocusedScale): Float =
-    if (rememberReduceMotion()) 1f else focusedScale
+fun cardFocusedScale(
+    @Suppress("UNUSED_PARAMETER") focusedScale: Float = CardOutline.FocusedScale,
+): Float = 1f
 
 /**
  * Signature Card focus behavior for TV Material3 [androidx.tv.material3.Card]s
- * (the poster/episode/cast cards): a small lift, the [CardOutline] white
- * outline and a soft drop shadow, matching tvOS's outlined cards. Under
- * reduced motion cards keep their size; the outline and shadow mark focus.
+ * (the poster/episode/cast cards): crisp [CardOutline] white outline with no
+ * zoom animation or drop shadow glow for snappy low-end TV performance.
  *
  * Usage:
  * ```
@@ -144,11 +114,6 @@ fun siloCardDefaults(
         } else {
             CardDefaults.border(focusedBorder = outline)
         },
-        glow = CardDefaults.glow(
-            focusedGlow = Glow(
-                elevationColor = CardOutline.shadowColor,
-                elevation = CardOutline.shadowElevation,
-            ),
-        ),
+        glow = CardDefaults.glow(focusedGlow = Glow.None),
     )
 }

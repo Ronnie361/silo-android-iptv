@@ -10,11 +10,9 @@ import org.siloserver.silo.common.i18n.uppercaseForUi
 import org.siloserver.silo.model.catalog.CatalogBoxSet
 import org.siloserver.silo.model.catalog.boxSetCard
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -1370,12 +1368,10 @@ fun TvMainShell(
                 navController = nestedNav,
                 startDestination = firstTvRoute(),
                 modifier = Modifier.fillMaxSize(),
-                // Middle ground between the 700ms default and phone-snappy 200ms
-                // for tab-content switches (matches TvPageFadeDurationMs = 500).
-                enterTransition = { fadeIn(tween(500)) },
-                exitTransition = { fadeOut(tween(500)) },
-                popEnterTransition = { fadeIn(tween(500)) },
-                popExitTransition = { fadeOut(tween(500)) },
+                enterTransition = { EnterTransition.None },
+                exitTransition = { ExitTransition.None },
+                popEnterTransition = { EnterTransition.None },
+                popExitTransition = { ExitTransition.None },
             ) {
                 shellComposable(TvMainRoute.Video.route) {
                     TvHomeScreen(
@@ -1832,11 +1828,7 @@ fun TvMainShell(
                 val panel = TvTopMenuPanel.Root(dest)
                 val active = focusState.openPanel == panel
                 val anchor = tabAnchors[panel]
-                val panelAlpha by animateFloatAsState(
-                    targetValue = if (active) 1f else 0f,
-                    animationSpec = tween(durationMillis = if (active) 90 else 70),
-                    label = "tvTopMenuForYouPanelAlpha",
-                )
+                val panelAlpha = if (active) 1f else 0f
                 Box(
                     modifier = Modifier
                         .offset {
@@ -1872,11 +1864,7 @@ fun TvMainShell(
                 val panel = TvTopMenuPanel.Root(dest)
                 val active = focusState.openPanel == panel
                 val anchor = tabAnchors[panel]
-                val panelAlpha by animateFloatAsState(
-                    targetValue = if (active) 1f else 0f,
-                    animationSpec = tween(durationMillis = if (active) 90 else 70),
-                    label = "tvTopMenuCascadePanelAlpha",
-                )
+                val panelAlpha = if (active) 1f else 0f
                 Box(
                     modifier = Modifier
                         .offset {
