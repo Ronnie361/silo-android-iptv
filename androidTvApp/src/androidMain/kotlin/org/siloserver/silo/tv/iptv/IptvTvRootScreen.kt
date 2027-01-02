@@ -14,6 +14,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import org.koin.compose.koinInject
 import org.koin.compose.viewmodel.koinViewModel
@@ -58,7 +59,7 @@ fun IptvTvRootScreen(
     }
 
     LaunchedEffect(surface) {
-        onFullScreenPlayerChanged(surface == IptvTvSurface.PLAYER)
+        onFullScreenPlayerChanged(surface != IptvTvSurface.GUIDE)
     }
 
     fun returnToGuide() {
@@ -99,6 +100,7 @@ fun IptvTvRootScreen(
                     IptvTvEmptyOnboardingScreen(
                         contentTopInset = contentTopInset,
                         viewModel = viewModel,
+                        vodViewModel = vodViewModel,
                         focusRequest = focusRequest + guideReturnNonce,
                         onInitialContentFocus = onInitialContentFocus,
                         onRequestTopMenuFocus = onRequestTopMenuFocus,
@@ -197,7 +199,7 @@ fun IptvTvRootScreen(
                 IptvTvSearchScreen(
                     query = query,
                     result = result,
-                    contentTopInset = contentTopInset,
+                    contentTopInset = 24.dp,
                     onQueryChange = viewModel::updateSearchQuery,
                     onWatchChannel = { ch ->
                         playerController.openLive(ch, state.visibleChannels.ifEmpty { listOf(ch) })
@@ -221,7 +223,7 @@ fun IptvTvRootScreen(
                     state = state,
                     viewModel = viewModel,
                     vodViewModel = vodViewModel,
-                    contentTopInset = contentTopInset,
+                    contentTopInset = 24.dp,
                     onBack = ::returnToGuide,
                 )
             }

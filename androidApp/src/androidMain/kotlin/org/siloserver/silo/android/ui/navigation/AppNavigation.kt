@@ -114,7 +114,10 @@ import org.siloserver.silo.android.cast.SiloCastController
 import org.siloserver.silo.android.cast.SiloCastSessionManager
 import org.siloserver.silo.android.ui.screens.cast.SiloCastLaunchHaptics
 import org.siloserver.silo.android.ui.screens.cast.SiloCastMiniBar
+import org.siloserver.silo.android.iptv.IptvPhoneSettingsScreen
 import org.siloserver.silo.android.ui.screens.MainScreen
+import org.siloserver.silo.iptv.viewmodel.IptvGuideViewModel
+import org.siloserver.silo.iptv.viewmodel.IptvVodViewModel
 import org.siloserver.silo.android.ui.screens.audiobook.AudiobookPlaybackBridge
 import org.siloserver.silo.android.ui.screens.audiobook.AudiobookPlaybackRequest
 import org.siloserver.silo.android.ui.screens.audiobook.AudiobookSessionViewModel
@@ -2165,6 +2168,7 @@ fun AppNavigation(
                 onOpenInterface = { navController.navigate(Route.SettingsInterface.route) },
                 onOpenPlayback = { navController.navigate(Route.SettingsPlayback.route) },
                 onOpenSubtitles = { navController.navigate(Route.SettingsSubtitles.route) },
+                onOpenIptv = { navController.navigate(Route.SettingsIptv.route) },
                 onOpenDownloads = { navController.navigate(Route.SettingsDownloads.route) },
                 onOpenAccountServer = { navController.navigate(Route.SettingsAccountServer.route) },
                 onOpenSupportAbout = { navController.navigate(Route.SettingsSupportAbout.route) },
@@ -2219,6 +2223,18 @@ fun AppNavigation(
             SettingsSubtitlesScreen(
                 viewModel = koinViewModel(viewModelStoreOwner = settingsOwner(navController, entry)),
                 onBackClick = { navController.popBackStack() },
+            )
+        }
+        composable(Route.SettingsIptv.route) {
+            val iptvGuideViewModel: IptvGuideViewModel = koinViewModel()
+            val iptvVodViewModel: IptvVodViewModel = koinViewModel()
+            val iptvState by iptvGuideViewModel.uiState.collectAsState()
+            IptvPhoneSettingsScreen(
+                state = iptvState,
+                viewModel = iptvGuideViewModel,
+                vodViewModel = iptvVodViewModel,
+                bottomPadding = 0.dp,
+                onBack = { navController.popBackStack() },
             )
         }
         composable(Route.SettingsDownloads.route) { entry ->

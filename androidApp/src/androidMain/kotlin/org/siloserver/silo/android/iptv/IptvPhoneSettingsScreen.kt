@@ -73,11 +73,14 @@ fun IptvPhoneSettingsScreen(
     vodViewModel: IptvVodViewModel? = null,
     bottomPadding: Dp,
     onBack: () -> Unit,
+    showTopBar: Boolean = true,
 ) {
-    BackHandler(onBack = onBack)
     val scope = rememberCoroutineScope()
     val settingsStore = viewModel.repository.settingsStore
     var addFormMode by remember { mutableStateOf<IptvAccountType?>(null) }
+    BackHandler(enabled = showTopBar || addFormMode != null) {
+        if (addFormMode != null) addFormMode = null else onBack()
+    }
     var showSendToTvDialog by remember { mutableStateOf(false) }
     var showExportBackupDialog by remember { mutableStateOf(false) }
     var showImportBackupDialog by remember { mutableStateOf(false) }
@@ -87,17 +90,26 @@ fun IptvPhoneSettingsScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(IptvDesignTokens.BackgroundBrush)
-            .statusBarsPadding(),
+            .then(
+                if (showTopBar) {
+                    Modifier
+                        .background(IptvDesignTokens.BackgroundBrush)
+                        .statusBarsPadding()
+                } else {
+                    Modifier
+                },
+            ),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            IconButton(onClick = { if (addFormMode != null) addFormMode = null else onBack() }) {
-                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = Color.White)
+        if (showTopBar) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(onClick = { if (addFormMode != null) addFormMode = null else onBack() }) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = Color.White)
+                }
+                Text("Live TV Settings", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
             }
-            Text("Live TV Settings", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
         }
 
         LazyColumn(
@@ -110,6 +122,7 @@ fun IptvPhoneSettingsScreen(
                     PhoneAddAccountForm(
                         mode = addFormMode!!,
                         viewModel = viewModel,
+                        vodViewModel = vodViewModel,
                         onDone = { addFormMode = null },
                     )
                 }
@@ -584,13 +597,17 @@ fun IptvPhoneSearchScreen(
 private fun PhoneAddAccountForm(
     mode: IptvAccountType,
     viewModel: IptvGuideViewModel,
+    vodViewModel: IptvVodViewModel? = null,
     onDone: () -> Unit,
 ) {
+    val guideState by viewModel.uiState.collectAsState()
+    val scope = rememberCoroutineScope()
     var name by remember { mutableStateOf("") }
     var url by remember { mutableStateOf("") }
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var epgUrl by remember { mutableStateOf("") }
+    var includeVod by remember(guideState.settings.vodEnabled) { mutableStateOf(guideState.settings.vodEnabled) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
 
@@ -638,6 +655,11 @@ private fun PhoneAddAccountForm(
             colors = phoneTextFieldColors(),
             modifier = Modifier.fillMaxWidth(),
         )
+        PhoneToggleItem(
+            title = "Include Movies & Series (VOD)",
+            checked = includeVod,
+            onChange = { includeVod = it },
+        )
         if (!error.isNullOrBlank()) {
             Text(error!!, color = IptvDesignTokens.DestructiveRed, fontSize = 12.sp)
         }
@@ -649,17 +671,26 @@ private fun PhoneAddAccountForm(
             onClick = {
                 busy = true
                 error = null
-                if (mode == IptvAccountType.XTREAM) {
-                    viewModel.addXtreamAccount(name, url, username, password, epgUrl.takeIf { it.isNotBlank() }) { res ->
-                        busy = false
-                        error = res.exceptionOrNull()?.message
-                        if (res.isSuccess) onDone()
-                    }
-                } else {
-                    viewModel.addM3uAccount(name, url, epgUrl.takeIf { it.isNotBlank() }) { res ->
-                        busy = false
-                        error = res.exceptionOrNull()?.message
-                        if (res.isSuccess) onDone()
+                scope.launch {
+                    viewModel.repository.settingsStore.setVodEnabled(includeVod)
+                    if (mode == IptvAccountType.XTREAM) {
+                        viewModel.addXtreamAccount(name, url, username, password, epgUrl.takeIf { it.isNotBlank() }) { res ->
+                            busy = false
+                            error = res.exceptionOrNull()?.message
+                            if (res.isSuccess) {
+                                if (includeVod) vodViewModel?.refreshVodCatalogNow()
+                                onDone()
+                            }
+                        }
+                    } else {
+                        viewModel.addM3uAccount(name, url, epgUrl.takeIf { it.isNotBlank() }) { res ->
+                            busy = false
+                            error = res.exceptionOrNull()?.message
+                            if (res.isSuccess) {
+                                if (includeVod) vodViewModel?.refreshVodCatalogNow()
+                                onDone()
+                            }
+                        }
                     }
                 }
             },

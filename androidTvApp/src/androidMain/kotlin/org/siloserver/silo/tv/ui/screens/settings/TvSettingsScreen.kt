@@ -32,8 +32,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Logout
@@ -45,6 +47,7 @@ import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.SmartDisplay
+import androidx.compose.material.icons.outlined.Tv
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.platform.LocalDensity
@@ -407,6 +410,12 @@ internal enum class TvSettingsCategory(
         blurb = CommonR.string.settings_category_subtitlesSubtitle,
         icon = Icons.Outlined.ClosedCaption,
     ),
+    LiveTv(
+        title = CommonR.string.settings_category_iptv,
+        railDescription = CommonR.string.settings_category_iptvSubtitle,
+        blurb = CommonR.string.settings_category_iptvSubtitle,
+        icon = Icons.Outlined.Tv,
+    ),
     AccountServer(
         title = CommonR.string.settings_category_accountServer,
         railDescription = CommonR.string.settings_category_accountServerSubtitle,
@@ -663,20 +672,26 @@ private fun SettingsRail(
             onClick = onSwitchProfile,
         )
         Spacer(modifier = Modifier.height(6.dp))
-        visibleCategories.forEach { category ->
-            SettingsRailCategoryRow(
-                category = category,
-                selected = category == selectedCategory && !railActionHasFocus,
-                onClick = { onEnterCategory(category) },
-                onFocused = {
-                    railActionHasFocus = false
-                    onRailCategoryFocused()
-                    onCategorySelected(category)
-                },
-                focusRequester = categoryFocusRequesters.getValue(category),
-            )
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            visibleCategories.forEach { category ->
+                SettingsRailCategoryRow(
+                    category = category,
+                    selected = category == selectedCategory && !railActionHasFocus,
+                    onClick = { onEnterCategory(category) },
+                    onFocused = {
+                        railActionHasFocus = false
+                        onRailCategoryFocused()
+                        onCategorySelected(category)
+                    },
+                    focusRequester = categoryFocusRequesters.getValue(category),
+                )
+            }
         }
-        Spacer(modifier = Modifier.weight(1f))
         SettingsRailActionRow(
             label = stringResource(CommonR.string.settings_signOut),
             icon = Icons.AutoMirrored.Filled.Logout,
@@ -976,6 +991,9 @@ private fun SettingsDetailPane(
                         onSubtitleDeviceOverrideEnabledChanged = onSubtitleDeviceOverrideEnabledChanged,
                         onSubtitleMatchesDeviceChanged = onSubtitleMatchesDeviceChanged,
                         onBrightnessChanged = onBrightnessChanged,
+                    )
+                    TvSettingsCategory.LiveTv -> TvIptvSettingsPane(
+                        firstFocusRequester = detailFocusRequester,
                     )
                     TvSettingsCategory.AccountServer -> TvAccountServerSettingsPane(
                         state = state,
@@ -1405,7 +1423,10 @@ private val TvSettingsCategory.unsavedPage: SettingsPage?
         TvSettingsCategory.Appearance -> SettingsPage.Appearance
         TvSettingsCategory.Playback -> SettingsPage.Playback
         TvSettingsCategory.Subtitles -> SettingsPage.Subtitles
-        TvSettingsCategory.AccountServer, TvSettingsCategory.SupportAbout -> null
+        TvSettingsCategory.LiveTv,
+        TvSettingsCategory.AccountServer,
+        TvSettingsCategory.SupportAbout,
+        -> null
     }
 
 @Composable

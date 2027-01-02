@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="iptv_tab_live_tv">Live TV</string>
+    <string name="settings_category_iptv">Live TV (IPTV)</string>
+    <string name="settings_category_iptvSubtitle">Playlists, VOD, EPG and playback</string>
 </resources>

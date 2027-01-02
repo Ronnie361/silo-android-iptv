@@ -1600,7 +1600,7 @@ internal fun IptvTvPillButton(
 
     Row(
         modifier = Modifier
-            .height(30.dp)
+            .height(32.dp)
             .clip(CircleShape)
             .background(bg)
             .then(
@@ -1608,7 +1608,6 @@ internal fun IptvTvPillButton(
             )
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .onFocusChanged { focused = it.isFocused }
-            .focusable()
             .clickable(onClick = onClick)
             .padding(horizontal = 13.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1631,13 +1630,12 @@ internal fun IptvTvCircleIconButton(
     var focused by remember { mutableStateOf(false) }
     Box(
         modifier = Modifier
-            .size(30.dp)
+            .size(32.dp)
             .clip(CircleShape)
             .background(if (focused) IptvDesignTokens.FocusBg else IptvDesignTokens.Surface2)
             .then(if (focused) Modifier.border(2.dp, Color.White, CircleShape) else Modifier)
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .onFocusChanged { focused = it.isFocused }
-            .focusable()
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
@@ -1660,13 +1658,12 @@ private fun IptvTvToolbarPill(
     var focused by remember { mutableStateOf(false) }
     Row(
         modifier = Modifier
-            .height(26.dp)
+            .height(28.dp)
             .clip(CircleShape)
             .background(if (focused) IptvDesignTokens.FocusBg else IptvDesignTokens.Surface1)
             .then(if (focused) Modifier.border(1.5.dp, Color.White, CircleShape) else Modifier)
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .onFocusChanged { focused = it.isFocused }
-            .focusable()
             .clickable(onClick = onClick)
             .padding(horizontal = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1689,13 +1686,12 @@ private fun IptvTvToolbarIcon(
     var focused by remember { mutableStateOf(false) }
     Box(
         modifier = Modifier
-            .size(26.dp)
+            .size(28.dp)
             .clip(CircleShape)
             .background(if (focused) IptvDesignTokens.FocusBg else IptvDesignTokens.Surface1)
             .then(if (focused) Modifier.border(1.5.dp, Color.White, CircleShape) else Modifier)
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .onFocusChanged { focused = it.isFocused }
-            .focusable()
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {

@@ -41,6 +41,7 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Scaffold
@@ -69,6 +70,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.sp
 import org.koin.compose.viewmodel.koinViewModel
+import org.siloserver.silo.android.iptv.IptvPhoneSettingsScreen
 import org.siloserver.silo.android.ui.components.SignOutConfirmDialog
 import org.siloserver.silo.android.ui.components.SiloTopBar
 import org.siloserver.silo.android.ui.screens.downloads.DownloadsViewModel
@@ -82,12 +84,14 @@ import org.siloserver.silo.common.i18n.stringResourceWithNames
 import org.siloserver.silo.common.ui.settings.SettingsAcknowledgements
 import org.siloserver.silo.common.ui.settings.TheatreGlassColors
 import org.siloserver.silo.common.ui.settings.theatreGlassCanvas
+import org.siloserver.silo.iptv.viewmodel.IptvGuideViewModel
+import org.siloserver.silo.iptv.viewmodel.IptvVodViewModel
 
 /** Silo's privacy policy URL, kept here for Diagnostics / About compatibility. */
 internal const val SILO_PRIVACY_POLICY_URL = SettingsAcknowledgements.PRIVACY_POLICY_URL
 
 /**
- * The 7 unified Android Phone & Tablet Settings categories.
+ * The unified Android Phone & Tablet Settings categories.
  * `Downloads` is capability-gated and hidden when unavailable with no local items.
  */
 enum class MobileSettingsCategory(
@@ -119,6 +123,12 @@ enum class MobileSettingsCategory(
         subtitleRes = CommonR.string.settings_category_subtitlesSubtitle,
         icon = Icons.Filled.Subtitles,
         accent = SiloAccent.Rose,
+    ),
+    LiveTv(
+        titleRes = CommonR.string.settings_category_iptv,
+        subtitleRes = CommonR.string.settings_category_iptvSubtitle,
+        icon = Icons.Filled.Tv,
+        accent = SiloAccent.Amber,
     ),
     Downloads(
         titleRes = CommonR.string.settings_category_downloads,
@@ -165,6 +175,7 @@ fun SettingsScreen(
     onOpenInterface: () -> Unit = {},
     onOpenPlayback: () -> Unit = {},
     onOpenSubtitles: () -> Unit = {},
+    onOpenIptv: () -> Unit = {},
     onOpenDownloads: () -> Unit = {},
     onOpenAccountServer: () -> Unit = {},
     onOpenSupportAbout: () -> Unit = {},
@@ -237,6 +248,7 @@ fun SettingsScreen(
                         MobileSettingsCategory.Appearance -> onOpenInterface()
                         MobileSettingsCategory.Playback -> onOpenPlayback()
                         MobileSettingsCategory.Subtitles -> onOpenSubtitles()
+                        MobileSettingsCategory.LiveTv -> onOpenIptv()
                         MobileSettingsCategory.Downloads -> onOpenDownloads()
                         MobileSettingsCategory.AccountServer -> onOpenAccountServer()
                         MobileSettingsCategory.SupportAbout -> onOpenSupportAbout()
@@ -576,6 +588,19 @@ private fun TabletTwoPaneSettings(
                             onOpenAdvanced = { detailSubpage = TabletDetailSubpage.PlaybackAdvanced },
                         )
                         MobileSettingsCategory.Subtitles -> SettingsSubtitlesPane(viewModel = viewModel)
+                        MobileSettingsCategory.LiveTv -> {
+                            val iptvGuideViewModel: IptvGuideViewModel = koinViewModel()
+                            val iptvVodViewModel: IptvVodViewModel = koinViewModel()
+                            val iptvState by iptvGuideViewModel.uiState.collectAsState()
+                            IptvPhoneSettingsScreen(
+                                state = iptvState,
+                                viewModel = iptvGuideViewModel,
+                                vodViewModel = iptvVodViewModel,
+                                bottomPadding = 0.dp,
+                                onBack = {},
+                                showTopBar = false,
+                            )
+                        }
                         MobileSettingsCategory.Downloads -> SettingsDownloadsPane(
                             viewModel = viewModel,
                             downloadsViewModel = downloadsViewModel,
@@ -637,6 +662,10 @@ private fun matchesCategory(
                 "subtitles", "captions", "language", "mode", "forced", "font", "color",
                 "background", "outline", "position", "brightness", "hdr", "dolby vision",
             ),
+        )
+        MobileSettingsCategory.LiveTv -> search.matches(
+            "iptv", "live tv", "vod", "movies", "series", "xtream", "m3u",
+            "playlist", "epg", "guide", "channels", "catch-up", "cloud sync",
         )
         MobileSettingsCategory.Downloads -> search.matches(
             *searchTerms(

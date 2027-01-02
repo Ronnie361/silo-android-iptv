@@ -172,6 +172,7 @@ sealed class Route(val route: String) {
     data object SettingsPlayback : Route("settings/playback")
     data object SettingsPlaybackAdvanced : Route("settings/playback/advanced")
     data object SettingsSubtitles : Route("settings/subtitles")
+    data object SettingsIptv : Route("settings/iptv")
     data object SettingsDownloads : Route("settings/downloads")
     data object SettingsAccountServer : Route("settings/account_server")
     data object SettingsExternalSignIn : Route("settings/account_server/external_sign_in")

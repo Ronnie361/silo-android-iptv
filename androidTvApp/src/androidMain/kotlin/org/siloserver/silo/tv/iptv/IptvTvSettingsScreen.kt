@@ -4,7 +4,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,9 +20,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.GridOn
@@ -35,16 +38,19 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
@@ -95,8 +101,16 @@ private enum class SettingsSection(
 }
 
 /**
- * Live TV Settings matching `silo-apple` screenshots `06`–`10-settings-*.png`.
+ * Live TV Settings with reliable TV-remote D-pad scrolling & focus containment:
+ * - Single focus target per row (no duplicate `.focusable().clickable()`).
+ * - Fixed-size sections & forms use `verticalScroll` so every off-screen card is in the focus tree
+ *   and scrolls smoothly into view on D-pad Up/Down.
+ * - Long category lists (`Channels`, `Parental Controls`) use `LazyColumn` with one focusable item
+ *   per row so Compose brings off-screen rows into view reliably.
+ * - Explicit Right/Left pane handoff with `.focusGroup()` and `FocusDirection.Down -> Cancel`
+ *   prevents D-pad scrolling from ever escaping into the sidebar or wiping active forms.
  */
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun IptvTvSettingsScreen(
     state: IptvGuideUiState,
@@ -112,22 +126,77 @@ fun IptvTvSettingsScreen(
     var showCloudSyncUrlEditor by remember { mutableStateOf(false) }
     var activeLanSyncMode by remember { mutableStateOf<TvLanSyncMode?>(null) }
     val cloudState by viewModel.cloudSyncState.collectAsState()
-    val firstSectionFocusRequester = remember { FocusRequester() }
+
+    val sectionFocusRequesters = remember {
+        SettingsSection.entries.associateWith { FocusRequester() }
+    }
+    val detailPaneFocusRequester = remember { FocusRequester() }
+    val detailScrollState = rememberScrollState()
+    val detailListState = rememberLazyListState()
+    var detailFocusRequestNonce by remember { mutableIntStateOf(0) }
+
+    val hasActiveSubForm = activeLanSyncMode != null ||
+        showAddXtreamForm ||
+        showAddM3uForm ||
+        showPinEditor ||
+        showCloudSyncUrlEditor
+
+    fun clearForms() {
+        showAddXtreamForm = false
+        showAddM3uForm = false
+        showPinEditor = false
+        showCloudSyncUrlEditor = false
+        activeLanSyncMode = null
+    }
 
     LaunchedEffect(Unit) {
         repeat(5) {
             withFrameNanos { }
-            if (runCatching { firstSectionFocusRequester.requestFocus() }.isSuccess) return@LaunchedEffect
+            if (runCatching { sectionFocusRequesters.getValue(selectedSection).requestFocus() }.isSuccess) {
+                return@LaunchedEffect
+            }
+        }
+    }
+
+    // Reset detail scroll position when switching sections or opening/closing forms
+    LaunchedEffect(selectedSection, hasActiveSubForm) {
+        detailScrollState.scrollTo(0)
+        runCatching { detailListState.scrollToItem(0) }
+    }
+
+    // Explicitly move focus into the right detail pane when requested (D-pad Right / form open)
+    LaunchedEffect(detailFocusRequestNonce) {
+        if (detailFocusRequestNonce <= 0) return@LaunchedEffect
+        repeat(6) {
+            withFrameNanos { }
+            if (runCatching { detailPaneFocusRequester.requestFocus() }.isSuccess) {
+                return@LaunchedEffect
+            }
         }
     }
 
     BackHandler {
         when {
-            activeLanSyncMode != null -> activeLanSyncMode = null
-            showAddXtreamForm -> showAddXtreamForm = false
-            showAddM3uForm -> showAddM3uForm = false
-            showPinEditor -> showPinEditor = false
-            showCloudSyncUrlEditor -> showCloudSyncUrlEditor = false
+            activeLanSyncMode != null -> {
+                activeLanSyncMode = null
+                detailFocusRequestNonce++
+            }
+            showAddXtreamForm -> {
+                showAddXtreamForm = false
+                detailFocusRequestNonce++
+            }
+            showAddM3uForm -> {
+                showAddM3uForm = false
+                detailFocusRequestNonce++
+            }
+            showPinEditor -> {
+                showPinEditor = false
+                detailFocusRequestNonce++
+            }
+            showCloudSyncUrlEditor -> {
+                showCloudSyncUrlEditor = false
+                detailFocusRequestNonce++
+            }
             else -> onBack()
         }
     }
@@ -171,7 +240,8 @@ fun IptvTvSettingsScreen(
             Column(
                 modifier = Modifier
                     .width(220.dp)
-                    .fillMaxHeight(),
+                    .fillMaxHeight()
+                    .focusGroup(),
                 verticalArrangement = Arrangement.spacedBy(5.dp),
             ) {
                 val activeCount = state.accounts.count { it.isActive }
@@ -184,28 +254,37 @@ fun IptvTvSettingsScreen(
                         SettingsSection.ACCOUNTS -> if (state.accounts.isEmpty()) "No provider" else "${state.accounts.size} provider · $activeCount active"
                         SettingsSection.TV_GUIDE -> if (lastEpg != null) "Updated ${IptvGuideTimeline.formatClockHm(lastEpg)}" else "Provider XMLTV"
                         SettingsSection.CHANNELS -> "$visibleGroupsCount of $totalGroupsCount groups shown"
-                        SettingsSection.PLAYBACK -> "${state.settings.streamFormat.extension.uppercase()} · auto-reconnect ${if (state.settings.autoReconnect) "on" else "off"}"
+                        SettingsSection.PLAYBACK -> "${state.settings.streamFormat.extension.uppercase()} · VOD ${if (state.settings.vodEnabled) "on" else "off"}"
                         SettingsSection.PARENTAL -> if (state.settings.lockAdultGroups) "Adult groups locked" else "Unlocked"
                     }
                     SettingsSidebarItem(
                         section = sec,
                         subtitle = subtitle,
                         selected = selectedSection == sec,
-                        focusRequester = if (sec == SettingsSection.ACCOUNTS) firstSectionFocusRequester else null,
+                        focusRequester = sectionFocusRequesters.getValue(sec),
+                        onFocused = {
+                            if (!hasActiveSubForm && selectedSection != sec) {
+                                selectedSection = sec
+                            }
+                        },
+                        onEnterDetail = {
+                            if (selectedSection != sec) {
+                                selectedSection = sec
+                                clearForms()
+                            }
+                            detailFocusRequestNonce++
+                        },
                         onClick = {
                             selectedSection = sec
-                            showAddXtreamForm = false
-                            showAddM3uForm = false
-                            showPinEditor = false
-                            showCloudSyncUrlEditor = false
-                            activeLanSyncMode = null
+                            clearForms()
+                            detailFocusRequestNonce++
                         },
                     )
                 }
 
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    text = "Live TV only. Settings apply to every IPTV account; your Silo Server library is not affected.",
+                    text = "Live TV settings apply to every IPTV account. Press Right or OK to scroll options.",
                     color = IptvDesignTokens.TextTertiary,
                     fontSize = 9.sp,
                     lineHeight = 13.sp,
@@ -213,56 +292,209 @@ fun IptvTvSettingsScreen(
                 )
             }
 
-            // Right Detail Pane
-            LazyColumn(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight(),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                contentPadding = PaddingValues(bottom = 28.dp),
-            ) {
-                when {
-                    activeLanSyncMode != null -> {
-                        item {
+            // Right Detail Pane with explicit focus containment so D-pad Up/Down scrolls smoothly
+            // and never escapes sideways into the sidebar.
+            val detailPaneModifier = Modifier
+                .weight(1f)
+                .fillMaxHeight()
+                .focusRequester(detailPaneFocusRequester)
+                .focusGroup()
+                .focusProperties {
+                    exit = { direction ->
+                        when (direction) {
+                            FocusDirection.Left -> sectionFocusRequesters.getValue(selectedSection)
+                            FocusDirection.Down -> FocusRequester.Cancel
+                            else -> FocusRequester.Default
+                        }
+                    }
+                }
+
+            val useLazyCategoryList = !hasActiveSubForm &&
+                (selectedSection == SettingsSection.CHANNELS || selectedSection == SettingsSection.PARENTAL)
+
+            if (useLazyCategoryList) {
+                // LazyColumn with 1 focusable row per item so long category lists scroll smoothly with D-pad
+                LazyColumn(
+                    state = detailListState,
+                    modifier = detailPaneModifier,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    contentPadding = PaddingValues(bottom = 36.dp),
+                ) {
+                    if (selectedSection == SettingsSection.CHANNELS) {
+                        item(key = "ch_cap_display") { SettingsGroupCaption("DISPLAY") }
+                        item(key = "ch_logos") {
+                            SettingsStandaloneRowContainer {
+                                SettingsToggleRow(
+                                    title = "Show channel logos",
+                                    checked = state.settings.showChannelLogos,
+                                    onToggle = { scope.launch { settingsStore.setShowChannelLogos(it) } },
+                                )
+                            }
+                        }
+                        item(key = "ch_scroll") {
+                            SettingsStandaloneRowContainer {
+                                SettingsToggleRow(
+                                    title = "Scroll long channel names",
+                                    checked = state.settings.scrollLongChannelNames,
+                                    onToggle = { scope.launch { settingsStore.setScrollLongChannelNames(it) } },
+                                )
+                            }
+                        }
+                        item(key = "ch_hide_no_guide") {
+                            SettingsStandaloneRowContainer {
+                                SettingsToggleRow(
+                                    title = "Hide channels with no guide data",
+                                    checked = state.settings.hideChannelsWithoutGuide,
+                                    onToggle = { scope.launch { settingsStore.setHideChannelsWithoutGuide(it) } },
+                                )
+                            }
+                        }
+
+                        if (state.allCategories.isNotEmpty()) {
+                            item(key = "ch_cap_groups") {
+                                Spacer(Modifier.height(6.dp))
+                                SettingsGroupCaption("VISIBLE GROUPS (SELECT TO SHOW / HIDE)")
+                            }
+                            items(state.allCategories, key = { "${it.accountId}|${it.categoryId}" }) { cat ->
+                                SettingsStandaloneRowContainer {
+                                    SettingsToggleRow(
+                                        title = cat.name,
+                                        checked = !cat.isHidden,
+                                        onToggle = { visible ->
+                                            scope.launch {
+                                                viewModel.repository.setCategoryHidden(cat.accountId, cat.categoryId, !visible)
+                                            }
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        // PARENTAL
+                        item(key = "par_cap_restrictions") { SettingsGroupCaption("RESTRICTIONS") }
+                        item(key = "par_lock_adult") {
+                            SettingsStandaloneRowContainer {
+                                SettingsToggleRow(
+                                    title = "Lock adult groups",
+                                    subtitle = "Requires PIN to view",
+                                    checked = state.settings.lockAdultGroups,
+                                    onToggle = { scope.launch { settingsStore.setLockAdultGroups(it) } },
+                                )
+                            }
+                        }
+                        item(key = "par_hide_locked") {
+                            SettingsStandaloneRowContainer {
+                                SettingsToggleRow(
+                                    title = "Hide locked channels in guide",
+                                    checked = state.settings.hideLockedChannelsInGuide,
+                                    onToggle = { scope.launch { settingsStore.setHideLockedChannelsInGuide(it) } },
+                                )
+                            }
+                        }
+                        item(key = "par_change_pin") {
+                            SettingsStandaloneRowContainer {
+                                SettingsValueRow(
+                                    title = "Change PIN",
+                                    value = if (state.settings.hasParentalPin) "Set" else "Not set",
+                                    onClick = {
+                                        showPinEditor = true
+                                        detailFocusRequestNonce++
+                                    },
+                                )
+                            }
+                        }
+
+                        val adultOrLocked = state.allCategories.filter { it.isAdult || it.isLocked }
+                        if (adultOrLocked.isNotEmpty()) {
+                            item(key = "par_cap_locked") {
+                                Spacer(Modifier.height(6.dp))
+                                SettingsGroupCaption("LOCKED GROUPS (${adultOrLocked.size})")
+                            }
+                            items(adultOrLocked, key = { "lock_${it.accountId}|${it.categoryId}" }) { cat ->
+                                SettingsStandaloneRowContainer {
+                                    SettingsToggleRow(
+                                        title = cat.name,
+                                        checked = cat.isLocked,
+                                        onToggle = { locked ->
+                                            scope.launch {
+                                                viewModel.repository.setCategoryLocked(cat.accountId, cat.categoryId, locked)
+                                            }
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Full verticalScroll Column keeps every row/card in the focus tree at all times
+                // so D-pad Up/Down scrolls smoothly from top to bottom with zero off-screen stalls.
+                Column(
+                    modifier = detailPaneModifier
+                        .verticalScroll(detailScrollState)
+                        .padding(bottom = 36.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    when {
+                        activeLanSyncMode != null -> {
                             IptvTvLanSyncCard(
                                 mode = activeLanSyncMode!!,
                                 siloAccountLabel = state.activeSiloAccount.displayLabel,
                                 viewModel = viewModel,
-                                onDone = { activeLanSyncMode = null },
+                                onDone = {
+                                    activeLanSyncMode = null
+                                    detailFocusRequestNonce++
+                                },
                             )
                         }
-                    }
 
-                    showAddXtreamForm -> {
-                        item {
+                        showAddXtreamForm -> {
                             AddXtreamAccountCard(
-                                onCancel = { showAddXtreamForm = false },
-                                onSubmit = { name, url, user, pass, epg, onResult ->
-                                    viewModel.addXtreamAccount(name, url, user, pass, epg) { res ->
-                                        onResult(res.exceptionOrNull()?.message)
-                                        if (res.isSuccess) showAddXtreamForm = false
+                                initialVodEnabled = state.settings.vodEnabled,
+                                onCancel = {
+                                    showAddXtreamForm = false
+                                    detailFocusRequestNonce++
+                                },
+                                onSubmit = { name, url, user, pass, epg, includeVod, onResult ->
+                                    scope.launch {
+                                        settingsStore.setVodEnabled(includeVod)
+                                        viewModel.addXtreamAccount(name, url, user, pass, epg) { res ->
+                                            onResult(res.exceptionOrNull()?.message)
+                                            if (res.isSuccess) {
+                                                if (includeVod) vodViewModel?.refreshVodCatalogNow()
+                                                showAddXtreamForm = false
+                                                detailFocusRequestNonce++
+                                            }
+                                        }
                                     }
                                 },
                             )
                         }
-                    }
 
-                    showAddM3uForm -> {
-                        item {
+                        showAddM3uForm -> {
                             AddM3uAccountCard(
-                                onCancel = { showAddM3uForm = false },
-                                onSubmit = { name, url, epg, onResult ->
-                                    viewModel.addM3uAccount(name, url, epg) { res ->
-                                        onResult(res.exceptionOrNull()?.message)
-                                        if (res.isSuccess) showAddM3uForm = false
+                                initialVodEnabled = state.settings.vodEnabled,
+                                onCancel = {
+                                    showAddM3uForm = false
+                                    detailFocusRequestNonce++
+                                },
+                                onSubmit = { name, url, epg, includeVod, onResult ->
+                                    scope.launch {
+                                        settingsStore.setVodEnabled(includeVod)
+                                        viewModel.addM3uAccount(name, url, epg) { res ->
+                                            onResult(res.exceptionOrNull()?.message)
+                                            if (res.isSuccess) {
+                                                if (includeVod) vodViewModel?.refreshVodCatalogNow()
+                                                showAddM3uForm = false
+                                                detailFocusRequestNonce++
+                                            }
+                                        }
                                     }
                                 },
                             )
                         }
-                    }
 
-                    showPinEditor -> {
-                        item {
+                        showPinEditor -> {
                             ParentalPinEditorCard(
                                 hasExistingPin = state.settings.hasParentalPin,
                                 onSavePin = { pin ->
@@ -270,15 +502,17 @@ fun IptvTvSettingsScreen(
                                         settingsStore.setParentalPin(pin)
                                         viewModel.showBanner(if (pin.isNullOrBlank()) "PIN cleared" else "Parental PIN saved")
                                         showPinEditor = false
+                                        detailFocusRequestNonce++
                                     }
                                 },
-                                onCancel = { showPinEditor = false },
+                                onCancel = {
+                                    showPinEditor = false
+                                    detailFocusRequestNonce++
+                                },
                             )
                         }
-                    }
 
-                    showCloudSyncUrlEditor -> {
-                        item {
+                        showCloudSyncUrlEditor -> {
                             TvCloudSyncUrlEditorCard(
                                 currentUrl = state.settings.cloudSyncCustomUrl,
                                 onSave = { newUrl ->
@@ -286,16 +520,18 @@ fun IptvTvSettingsScreen(
                                         settingsStore.setCloudSyncCustomUrl(newUrl)
                                         showCloudSyncUrlEditor = false
                                         viewModel.syncCloudNow()
+                                        detailFocusRequestNonce++
                                     }
                                 },
-                                onCancel = { showCloudSyncUrlEditor = false },
+                                onCancel = {
+                                    showCloudSyncUrlEditor = false
+                                    detailFocusRequestNonce++
+                                },
                             )
                         }
-                    }
 
-                    selectedSection == SettingsSection.ACCOUNTS -> {
-                        if (state.activeSiloAccount.displayLabel.isNotBlank()) {
-                            item {
+                        selectedSection == SettingsSection.ACCOUNTS -> {
+                            if (state.activeSiloAccount.displayLabel.isNotBlank()) {
                                 Text(
                                     text = "IPTV providers are saved with your Silo account (${state.activeSiloAccount.displayLabel}) and persist across sign-out & sign-in.",
                                     color = IptvDesignTokens.TextTertiary,
@@ -303,37 +539,39 @@ fun IptvTvSettingsScreen(
                                     modifier = Modifier.padding(horizontal = 4.dp),
                                 )
                             }
-                        }
 
-                        items(state.accounts, key = { it.id }) { acc ->
-                            val chCount = state.allCategories.filter { it.accountId == acc.id }.size
-                            val totalCh = state.visibleChannels.count { it.accountId == acc.id }
-                            AccountProviderCard(
-                                account = acc,
-                                channelCount = totalCh,
-                                groupCount = chCount,
-                                isSyncing = acc.id in state.syncStatus.syncingAccountIds,
-                                onRefresh = { viewModel.refreshAccountNow(acc.id) },
-                                onRemove = { viewModel.removeAccount(acc.id) },
-                            )
-                        }
+                            state.accounts.forEach { acc ->
+                                val chCount = state.allCategories.filter { it.accountId == acc.id }.size
+                                val totalCh = state.visibleChannels.count { it.accountId == acc.id }
+                                AccountProviderCard(
+                                    account = acc,
+                                    channelCount = totalCh,
+                                    groupCount = chCount,
+                                    isSyncing = acc.id in state.syncStatus.syncingAccountIds,
+                                    onRefresh = { viewModel.refreshAccountNow(acc.id) },
+                                    onRemove = { viewModel.removeAccount(acc.id) },
+                                )
+                            }
 
-                        item {
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                                 DashedAddButton(
                                     label = "Add Xtream Account",
                                     modifier = Modifier.weight(1f),
-                                    onClick = { showAddXtreamForm = true },
+                                    onClick = {
+                                        showAddXtreamForm = true
+                                        detailFocusRequestNonce++
+                                    },
                                 )
                                 DashedAddButton(
                                     label = "Add M3U Playlist",
                                     modifier = Modifier.weight(1f),
-                                    onClick = { showAddM3uForm = true },
+                                    onClick = {
+                                        showAddM3uForm = true
+                                        detailFocusRequestNonce++
+                                    },
                                 )
                             }
-                        }
 
-                        item {
                             val hasBaked = viewModel.cloudSyncClient?.hasBakedDefaultUrl == true
                             SettingsGroupCaption("CLOUD SYNC")
                             SettingsCard {
@@ -365,41 +603,40 @@ fun IptvTvSettingsScreen(
                                         title = "Sync Server URL",
                                         subtitle = "Enter your sync server URL or leave blank for <Silo Server>/api/iptv-sync",
                                         value = state.settings.cloudSyncCustomUrl.ifBlank { "Auto" },
-                                        onClick = { showCloudSyncUrlEditor = true },
+                                        onClick = {
+                                            showCloudSyncUrlEditor = true
+                                            detailFocusRequestNonce++
+                                        },
                                     )
                                 }
                             }
-                        }
 
-                        item {
                             SettingsGroupCaption("PHONE SYNC & ENCRYPTED BACKUP (WI-FI)")
                             SettingsCard {
                                 SettingsValueRow(
                                     title = "Receive from Phone (Wi-Fi)",
                                     subtitle = "Show QR code & PIN to transfer credentials or restore a backup from your phone",
                                     value = "Open QR",
-                                    onClick = { activeLanSyncMode = TvLanSyncMode.RECEIVE_FROM_PHONE },
+                                    onClick = {
+                                        activeLanSyncMode = TvLanSyncMode.RECEIVE_FROM_PHONE
+                                        detailFocusRequestNonce++
+                                    },
                                 )
                                 if (state.accounts.isNotEmpty()) {
                                     SettingsValueRow(
                                         title = "Export Encrypted Backup to Phone",
                                         subtitle = "Download an AES-256 encrypted .silo-iptv backup to your phone over Wi-Fi",
                                         value = "Open QR",
-                                        onClick = { activeLanSyncMode = TvLanSyncMode.BACKUP_TO_PHONE },
+                                        onClick = {
+                                            activeLanSyncMode = TvLanSyncMode.BACKUP_TO_PHONE
+                                            detailFocusRequestNonce++
+                                        },
                                     )
                                 }
                             }
-                        }
 
-                        item {
                             SettingsGroupCaption("CONNECTION")
                             SettingsCard {
-                                SettingsValueRow(
-                                    title = "Content",
-                                    subtitle = "Movies and Series always come from Silo Server",
-                                    value = "Live TV only",
-                                    onClick = {},
-                                )
                                 SettingsToggleRow(
                                     title = "Sync channels on launch",
                                     checked = state.settings.syncOnLaunch,
@@ -421,10 +658,8 @@ fun IptvTvSettingsScreen(
                                 )
                             }
                         }
-                    }
 
-                    selectedSection == SettingsSection.TV_GUIDE -> {
-                        item {
+                        selectedSection == SettingsSection.TV_GUIDE -> {
                             SettingsGroupCaption("SOURCE & SCHEDULE")
                             SettingsCard {
                                 SettingsValueRow(
@@ -469,9 +704,7 @@ fun IptvTvSettingsScreen(
                                     )
                                 }
                             }
-                        }
 
-                        item {
                             SettingsGroupCaption("DISPLAY")
                             SettingsCard {
                                 SettingsToggleRow(
@@ -482,48 +715,8 @@ fun IptvTvSettingsScreen(
                                 )
                             }
                         }
-                    }
 
-                    selectedSection == SettingsSection.CHANNELS -> {
-                        item {
-                            SettingsGroupCaption("DISPLAY")
-                            SettingsCard {
-                                SettingsToggleRow(
-                                    title = "Show channel logos",
-                                    checked = state.settings.showChannelLogos,
-                                    onToggle = { scope.launch { settingsStore.setShowChannelLogos(it) } },
-                                )
-                                SettingsToggleRow(
-                                    title = "Scroll long channel names",
-                                    checked = state.settings.scrollLongChannelNames,
-                                    onToggle = { scope.launch { settingsStore.setScrollLongChannelNames(it) } },
-                                )
-                                SettingsToggleRow(
-                                    title = "Hide channels with no guide data",
-                                    checked = state.settings.hideChannelsWithoutGuide,
-                                    onToggle = { scope.launch { settingsStore.setHideChannelsWithoutGuide(it) } },
-                                )
-                            }
-                        }
-
-                        if (state.allCategories.isNotEmpty()) {
-                            item { SettingsGroupCaption("VISIBLE GROUPS (SELECT TO SHOW / HIDE)") }
-                            items(state.allCategories, key = { "${it.accountId}|${it.categoryId}" }) { cat ->
-                                SettingsToggleRow(
-                                    title = cat.name,
-                                    checked = !cat.isHidden,
-                                    onToggle = { visible ->
-                                        scope.launch {
-                                            viewModel.repository.setCategoryHidden(cat.accountId, cat.categoryId, !visible)
-                                        }
-                                    },
-                                )
-                            }
-                        }
-                    }
-
-                    selectedSection == SettingsSection.PLAYBACK -> {
-                        item {
+                        selectedSection == SettingsSection.PLAYBACK -> {
                             SettingsGroupCaption("STREAM")
                             SettingsCard {
                                 SettingsValueRow(
@@ -556,9 +749,7 @@ fun IptvTvSettingsScreen(
                                     onToggle = { scope.launch { settingsStore.setAutoReconnect(it) } },
                                 )
                             }
-                        }
 
-                        item {
                             SettingsGroupCaption("FEATURES")
                             SettingsCard {
                                 SettingsToggleRow(
@@ -596,46 +787,6 @@ fun IptvTvSettingsScreen(
                             }
                         }
                     }
-
-                    selectedSection == SettingsSection.PARENTAL -> {
-                        item {
-                            SettingsGroupCaption("RESTRICTIONS")
-                            SettingsCard {
-                                SettingsToggleRow(
-                                    title = "Lock adult groups",
-                                    subtitle = "Requires PIN to view",
-                                    checked = state.settings.lockAdultGroups,
-                                    onToggle = { scope.launch { settingsStore.setLockAdultGroups(it) } },
-                                )
-                                SettingsToggleRow(
-                                    title = "Hide locked channels in guide",
-                                    checked = state.settings.hideLockedChannelsInGuide,
-                                    onToggle = { scope.launch { settingsStore.setHideLockedChannelsInGuide(it) } },
-                                )
-                                SettingsValueRow(
-                                    title = "Change PIN",
-                                    value = if (state.settings.hasParentalPin) "Set" else "Not set",
-                                    onClick = { showPinEditor = true },
-                                )
-                            }
-                        }
-
-                        val adultOrLocked = state.allCategories.filter { it.isAdult || it.isLocked }
-                        if (adultOrLocked.isNotEmpty()) {
-                            item { SettingsGroupCaption("LOCKED GROUPS (${adultOrLocked.size})") }
-                            items(adultOrLocked, key = { "lock_${it.accountId}|${it.categoryId}" }) { cat ->
-                                SettingsToggleRow(
-                                    title = cat.name,
-                                    checked = cat.isLocked,
-                                    onToggle = { locked ->
-                                        scope.launch {
-                                            viewModel.repository.setCategoryLocked(cat.accountId, cat.categoryId, locked)
-                                        }
-                                    },
-                                )
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -660,14 +811,14 @@ private fun TvCloudSyncUrlEditorCard(
     ) {
         Text("Cloud Sync Server URL", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
         Text(
-            "Leave blank to use the built-in Cloudflare Worker URL (if baked into this build) or enter your Worker URL (e.g. https://silo-iptv-sync.yourname.workers.dev).",
+            "Leave blank to use automatic Cloud Sync or enter your custom sync server URL.",
             color = IptvDesignTokens.TextSecondary,
             fontSize = 11.sp,
         )
         TvInputField(
             label = "Cloud Sync URL (optional)",
             value = draft,
-            placeholder = "https://silo-iptv-sync.yourname.workers.dev",
+            placeholder = "https://your-sync-server.example",
             onValueChange = { draft = it },
         )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -680,18 +831,22 @@ private fun TvCloudSyncUrlEditorCard(
 
 /**
  * Full-screen onboarding card shown when the user opens Live TV with no IPTV accounts yet.
+ * Scrollable so Xtream/M3U forms and buttons never clip on 1080p TV screens.
  */
 @Composable
 fun IptvTvEmptyOnboardingScreen(
     contentTopInset: Dp,
     viewModel: IptvGuideViewModel,
+    vodViewModel: IptvVodViewModel? = null,
     focusRequest: Int = 0,
     onInitialContentFocus: () -> Unit = {},
     onRequestTopMenuFocus: () -> Unit,
 ) {
     var mode by remember { mutableStateOf<IptvAccountType?>(null) } // null = Phone Wi-Fi Sync (recommended on TV)
     val state by viewModel.uiState.collectAsState()
+    val scope = rememberCoroutineScope()
     val firstFocusRequester = remember { FocusRequester() }
+    val scrollState = rememberScrollState()
 
     LaunchedEffect(focusRequest) {
         repeat(5) {
@@ -701,6 +856,10 @@ fun IptvTvEmptyOnboardingScreen(
                 return@LaunchedEffect
             }
         }
+    }
+
+    LaunchedEffect(mode) {
+        scrollState.scrollTo(0)
     }
 
     Column(
@@ -748,36 +907,58 @@ fun IptvTvEmptyOnboardingScreen(
             IptvTvPillButton("M3U Playlist", emphasized = mode == IptvAccountType.M3U) { mode = IptvAccountType.M3U }
         }
 
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(14.dp))
 
-        when (mode) {
-            null -> {
-                IptvTvLanSyncCard(
-                    mode = TvLanSyncMode.RECEIVE_FROM_PHONE,
-                    siloAccountLabel = state.activeSiloAccount.displayLabel,
-                    viewModel = viewModel,
-                    onDone = onRequestTopMenuFocus,
-                )
-            }
-            IptvAccountType.XTREAM -> {
-                AddXtreamAccountCard(
-                    onCancel = onRequestTopMenuFocus,
-                    onSubmit = { name, url, user, pass, epg, onResult ->
-                        viewModel.addXtreamAccount(name, url, user, pass, epg) { res ->
-                            onResult(res.exceptionOrNull()?.message)
-                        }
-                    },
-                )
-            }
-            IptvAccountType.M3U -> {
-                AddM3uAccountCard(
-                    onCancel = onRequestTopMenuFocus,
-                    onSubmit = { name, url, epg, onResult ->
-                        viewModel.addM3uAccount(name, url, epg) { res ->
-                            onResult(res.exceptionOrNull()?.message)
-                        }
-                    },
-                )
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .verticalScroll(scrollState)
+                .padding(bottom = 28.dp),
+        ) {
+            when (mode) {
+                null -> {
+                    IptvTvLanSyncCard(
+                        mode = TvLanSyncMode.RECEIVE_FROM_PHONE,
+                        siloAccountLabel = state.activeSiloAccount.displayLabel,
+                        viewModel = viewModel,
+                        onDone = onRequestTopMenuFocus,
+                    )
+                }
+                IptvAccountType.XTREAM -> {
+                    AddXtreamAccountCard(
+                        initialVodEnabled = state.settings.vodEnabled,
+                        onCancel = onRequestTopMenuFocus,
+                        onSubmit = { name, url, user, pass, epg, includeVod, onResult ->
+                            scope.launch {
+                                viewModel.repository.settingsStore.setVodEnabled(includeVod)
+                                viewModel.addXtreamAccount(name, url, user, pass, epg) { res ->
+                                    onResult(res.exceptionOrNull()?.message)
+                                    if (res.isSuccess && includeVod) {
+                                        vodViewModel?.refreshVodCatalogNow()
+                                    }
+                                }
+                            }
+                        },
+                    )
+                }
+                IptvAccountType.M3U -> {
+                    AddM3uAccountCard(
+                        initialVodEnabled = state.settings.vodEnabled,
+                        onCancel = onRequestTopMenuFocus,
+                        onSubmit = { name, url, epg, includeVod, onResult ->
+                            scope.launch {
+                                viewModel.repository.settingsStore.setVodEnabled(includeVod)
+                                viewModel.addM3uAccount(name, url, epg) { res ->
+                                    onResult(res.exceptionOrNull()?.message)
+                                    if (res.isSuccess && includeVod) {
+                                        vodViewModel?.refreshVodCatalogNow()
+                                    }
+                                }
+                            }
+                        },
+                    )
+                }
             }
         }
     }
@@ -789,6 +970,8 @@ private fun SettingsSidebarItem(
     subtitle: String,
     selected: Boolean,
     focusRequester: FocusRequester? = null,
+    onFocused: () -> Unit,
+    onEnterDetail: () -> Unit,
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -809,9 +992,16 @@ private fun SettingsSidebarItem(
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .onFocusChanged {
                 focused = it.isFocused
-                if (it.isFocused) onClick()
+                if (it.isFocused) onFocused()
             }
-            .focusable()
+            .onPreviewKeyEvent { ev ->
+                if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionRight) {
+                    onEnterDetail()
+                    true
+                } else {
+                    false
+                }
+            }
             .clickable(onClick = onClick)
             .padding(horizontal = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -935,11 +1125,11 @@ private fun AccountProviderCard(
             var removeFocused by remember { mutableStateOf(false) }
             Box(
                 modifier = Modifier
-                    .height(30.dp)
+                    .height(32.dp)
                     .clip(CircleShape)
                     .background(if (removeFocused) IptvDesignTokens.DestructiveRed else IptvDesignTokens.Surface2)
+                    .then(if (removeFocused) Modifier.border(2.dp, Color.White, CircleShape) else Modifier)
                     .onFocusChanged { removeFocused = it.isFocused }
-                    .focusable()
                     .clickable(onClick = onRemove)
                     .padding(horizontal = 14.dp),
                 contentAlignment = Alignment.Center,
@@ -977,9 +1167,12 @@ private fun DashedAddButton(label: String, modifier: Modifier = Modifier, onClic
             .height(38.dp)
             .clip(RoundedCornerShape(10.dp))
             .background(if (focused) IptvDesignTokens.FocusBg else IptvDesignTokens.Surface1)
-            .border(0.75.dp, IptvDesignTokens.BorderSubtle, RoundedCornerShape(10.dp))
+            .border(
+                width = if (focused) 2.dp else 0.75.dp,
+                color = if (focused) Color.White else IptvDesignTokens.BorderSubtle,
+                shape = RoundedCornerShape(10.dp),
+            )
             .onFocusChanged { focused = it.isFocused }
-            .focusable()
             .clickable(onClick = onClick),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
@@ -992,26 +1185,42 @@ private fun DashedAddButton(label: String, modifier: Modifier = Modifier, onClic
 }
 
 @Composable
-private fun AddXtreamAccountCard(
+internal fun AddXtreamAccountCard(
+    initialVodEnabled: Boolean = false,
     onCancel: () -> Unit,
-    onSubmit: (name: String, serverUrl: String, username: String, password: String, epgUrl: String?, onError: (String?) -> Unit) -> Unit,
+    onSubmit: (
+        name: String,
+        serverUrl: String,
+        username: String,
+        password: String,
+        epgUrl: String?,
+        includeVod: Boolean,
+        onError: (String?) -> Unit,
+    ) -> Unit,
 ) {
     var name by remember { mutableStateOf("") }
     var serverUrl by remember { mutableStateOf("") }
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var customEpg by remember { mutableStateOf("") }
+    var includeVod by remember(initialVodEnabled) { mutableStateOf(initialVodEnabled) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
 
     SettingsCard {
         Text("Add Xtream Codes Account", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(6.dp))
         TvInputField("Display name (optional)", name, "Home Provider") { name = it }
         TvInputField("Server URL", serverUrl, "http://line.provider.tv:8080") { serverUrl = it }
         TvInputField("Username", username, "silo_user") { username = it }
         TvInputField("Password", password, "••••••••", isPassword = true) { password = it }
         TvInputField("Custom XMLTV URL (optional)", customEpg, "Leave blank to use provider xmltv.php") { customEpg = it }
+        SettingsToggleRow(
+            title = "Include Movies & Series (VOD)",
+            subtitle = "Also load VOD catalog and show the Live TV | Movies | Series switcher",
+            checked = includeVod,
+            onToggle = { includeVod = it },
+        )
         if (!error.isNullOrBlank()) {
             Text(error!!, color = IptvDesignTokens.DestructiveRed, fontSize = 10.sp)
         }
@@ -1021,7 +1230,7 @@ private fun AddXtreamAccountCard(
                 if (busy) return@IptvTvPillButton
                 busy = true
                 error = null
-                onSubmit(name, serverUrl, username, password, customEpg.takeIf { it.isNotBlank() }) { err ->
+                onSubmit(name, serverUrl, username, password, customEpg.takeIf { it.isNotBlank() }, includeVod) { err ->
                     busy = false
                     error = err
                 }
@@ -1032,22 +1241,36 @@ private fun AddXtreamAccountCard(
 }
 
 @Composable
-private fun AddM3uAccountCard(
+internal fun AddM3uAccountCard(
+    initialVodEnabled: Boolean = false,
     onCancel: () -> Unit,
-    onSubmit: (name: String, playlistUrl: String, epgUrl: String?, onError: (String?) -> Unit) -> Unit,
+    onSubmit: (
+        name: String,
+        playlistUrl: String,
+        epgUrl: String?,
+        includeVod: Boolean,
+        onError: (String?) -> Unit,
+    ) -> Unit,
 ) {
     var name by remember { mutableStateOf("") }
     var playlistUrl by remember { mutableStateOf("") }
     var epgUrl by remember { mutableStateOf("") }
+    var includeVod by remember(initialVodEnabled) { mutableStateOf(initialVodEnabled) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
 
     SettingsCard {
         Text("Add M3U / M3U8 Playlist", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(6.dp))
         TvInputField("Playlist name", name, "My IPTV Playlist") { name = it }
         TvInputField("M3U / M3U8 URL", playlistUrl, "https://example.com/playlist.m3u8") { playlistUrl = it }
         TvInputField("XMLTV EPG URL (optional)", epgUrl, "https://example.com/epg.xml.gz") { epgUrl = it }
+        SettingsToggleRow(
+            title = "Include Movies & Series (VOD)",
+            subtitle = "Also import VOD entries from this playlist and show the Movies & Series switcher",
+            checked = includeVod,
+            onToggle = { includeVod = it },
+        )
         if (!error.isNullOrBlank()) {
             Text(error!!, color = IptvDesignTokens.DestructiveRed, fontSize = 10.sp)
         }
@@ -1057,7 +1280,7 @@ private fun AddM3uAccountCard(
                 if (busy) return@IptvTvPillButton
                 busy = true
                 error = null
-                onSubmit(name, playlistUrl, epgUrl.takeIf { it.isNotBlank() }) { err ->
+                onSubmit(name, playlistUrl, epgUrl.takeIf { it.isNotBlank() }, includeVod) { err ->
                     busy = false
                     error = err
                 }
@@ -1170,6 +1393,20 @@ private fun SettingsCard(content: @Composable () -> Unit) {
 }
 
 @Composable
+private fun SettingsStandaloneRowContainer(content: @Composable () -> Unit) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(IptvDesignTokens.Surface1)
+            .border(0.5.dp, IptvDesignTokens.BorderSubtle, RoundedCornerShape(10.dp))
+            .padding(horizontal = 4.dp, vertical = 2.dp),
+    ) {
+        content()
+    }
+}
+
+@Composable
 private fun SettingsValueRow(
     title: String,
     value: String,
@@ -1183,8 +1420,8 @@ private fun SettingsValueRow(
             .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
             .background(if (focused) IptvDesignTokens.FocusBg else Color.Transparent)
+            .then(if (focused) Modifier.border(1.5.dp, Color.White, RoundedCornerShape(8.dp)) else Modifier)
             .onFocusChanged { focused = it.isFocused }
-            .focusable()
             .clickable(onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1223,8 +1460,8 @@ private fun SettingsToggleRow(
             .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
             .background(if (focused) IptvDesignTokens.FocusBg else Color.Transparent)
+            .then(if (focused) Modifier.border(1.5.dp, Color.White, RoundedCornerShape(8.dp)) else Modifier)
             .onFocusChanged { focused = it.isFocused }
-            .focusable()
             .clickable { onToggle(!checked) }
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
